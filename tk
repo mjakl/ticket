@@ -75,13 +75,6 @@ init_tickets_dir() {
 
 TICKET_PAGER="${TICKET_PAGER:-${PAGER:-}}"
 
-# Prefer ripgrep if available, fall back to grep
-if command -v rg &>/dev/null; then
-    _grep() { rg "$@"; }
-else
-    _grep() { grep "$@"; }
-fi
-
 # Portable ISO date (GNU date supports -Iseconds, BSD date does not)
 _iso_date() {
     date -u +%Y-%m-%dT%H:%M:%SZ
