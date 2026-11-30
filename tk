@@ -293,7 +293,9 @@ ticket_path() {
     load_ticket_files || return 1
     for file in "${TICKET_FILES[@]}"; do
         [[ -f "$file" && ! -L "$file" ]] || continue
-        candidate=$(basename "$file" .md)
+        candidate=${file##*/}
+        # Like basename, keep the suffix if it is the entire filename.
+        [[ $candidate == .md ]] || candidate=${candidate%.md}
         [[ "$candidate" == *"$id"* ]] && matches+=("$file")
         [[ ${#matches[@]} -gt 1 ]] && break
     done
@@ -1631,7 +1633,8 @@ cmd_prune() {
     local head=0 count=0 retained=0
 
     for file in "${TICKET_FILES[@]}"; do
-        id=$(basename "$file" .md)
+        id=${file##*/}
+        id=${id%.md}
         status=$(yaml_field "$file" "status")
         file_by_id["$id"]="$file"
         if [[ "$status" == "closed" ]]; then
