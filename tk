@@ -75,13 +75,6 @@ init_tickets_dir() {
 
 TICKET_PAGER="${TICKET_PAGER:-${PAGER:-}}"
 
-# Prefer ripgrep if available, fall back to grep
-if command -v rg &>/dev/null; then
-    _grep() { rg "$@"; }
-else
-    _grep() { grep "$@"; }
-fi
-
 # Portable ISO date (GNU date supports -Iseconds, BSD date does not)
 _iso_date() {
     date -u +%Y-%m-%dT%H:%M:%SZ
@@ -300,7 +293,9 @@ ticket_path() {
     load_ticket_files || return 1
     for file in "${TICKET_FILES[@]}"; do
         [[ -f "$file" && ! -L "$file" ]] || continue
-        candidate=$(basename "$file" .md)
+        candidate=${file##*/}
+        # Like basename, keep the suffix if it is the entire filename.
+        [[ $candidate == .md ]] || candidate=${candidate%.md}
         [[ "$candidate" == *"$id"* ]] && matches+=("$file")
         [[ ${#matches[@]} -gt 1 ]] && break
     done
@@ -1638,7 +1633,8 @@ cmd_prune() {
     local head=0 count=0 retained=0
 
     for file in "${TICKET_FILES[@]}"; do
-        id=$(basename "$file" .md)
+        id=${file##*/}
+        id=${id%.md}
         status=$(yaml_field "$file" "status")
         file_by_id["$id"]="$file"
         if [[ "$status" == "closed" ]]; then

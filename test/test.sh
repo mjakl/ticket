@@ -57,11 +57,10 @@ new_workspace() {
     mktemp -d
 }
 
-first_ticket_id() {
-    local dir="$1"
-    local files=("$dir"/.tickets/*.md)
-    [[ -e "${files[0]}" ]] || fail "no ticket files found in $dir/.tickets"
-    basename "${files[0]}" .md
+assert_nonempty_lines() {
+    local count
+    count=$(awk 'length { n++ } END { print n+0 }' <<< "$LAST_OUTPUT")
+    [[ "$count" -eq "$1" ]] || fail "expected $1 nonempty lines, got $count"
 }
 
 file_mtime() {
@@ -321,7 +320,7 @@ EOF
 }
 
 test_parser_errors_are_not_suppressed() {
-    local dir fake_bin id count
+    local dir fake_bin id
     dir=$(new_workspace)
     fake_bin="$dir/fake-bin"
     mkdir -p "$fake_bin"
@@ -344,8 +343,10 @@ EOF
     run_in_dir "$dir" env PATH="$fake_bin:$PATH" "$TK" create "Must not publish" --parent "$id"
     assert_status 1
     assert_contains "awk exploded"
-    count=$(find "$dir/.tickets" -maxdepth 1 -name '*.md' | wc -l)
-    [[ "$count" -eq 1 ]] || fail "parser failure published a ticket"
+    shopt -s dotglob
+    local tickets=("$dir"/.tickets/*.md)
+    shopt -u dotglob
+    [[ ${#tickets[@]} -eq 1 && "${tickets[0]}" == "$dir/.tickets/$id.md" ]] || fail "expected only the original ticket"
 
     rm -rf "$dir"
 }
@@ -496,7 +497,7 @@ test_create_reads_description_from_stdin() {
 }
 
 test_list_and_closed_option_parsing() {
-    local dir line_count
+    local dir
     dir=$(new_workspace)
 
     write_ticket_file "$dir" open01 open "Open ticket"
@@ -532,13 +533,11 @@ test_list_and_closed_option_parsing() {
 
     run_in_dir "$dir" "$TK" closed --limit 1
     assert_status 0
-    line_count=$(printf '%s\n' "$LAST_OUTPUT" | sed '/^$/d' | wc -l)
-    [[ "$line_count" -eq 1 ]] || fail "expected one closed ticket, got $line_count"
+    assert_nonempty_lines 1
 
     run_in_dir "$dir" "$TK" closed --limit=1
     assert_status 0
-    line_count=$(printf '%s\n' "$LAST_OUTPUT" | sed '/^$/d' | wc -l)
-    [[ "$line_count" -eq 1 ]] || fail "expected one closed ticket, got $line_count"
+    assert_nonempty_lines 1
 
     run_in_dir "$dir" "$TK" closed --all
     assert_status 1
@@ -548,13 +547,13 @@ test_list_and_closed_option_parsing() {
 }
 
 test_closed_filters_before_applying_limit() {
-    local dir id line_count
+    local dir id i
     dir=$(new_workspace)
 
     write_ticket_file "$dir" old001 closed "Old closed ticket"
     touch -t 202001010000 "$dir/.tickets/old001.md"
 
-    for i in $(seq 1 101); do
+    for i in {1..101}; do
         printf -v id 'o%05d' "$i"
         write_ticket_file "$dir" "$id" open "Open $i"
     done
@@ -563,20 +562,18 @@ test_closed_filters_before_applying_limit() {
     assert_status 0
     assert_contains "old001"
 
-    for i in $(seq 1 105); do
+    for i in {1..105}; do
         printf -v id 'c%05d' "$i"
         write_ticket_file "$dir" "$id" closed "Closed $i"
     done
 
     run_in_dir "$dir" "$TK" closed --limit 150
     assert_status 0
-    line_count=$(printf '%s\n' "$LAST_OUTPUT" | sed '/^$/d' | wc -l)
-    [[ "$line_count" -eq 106 ]] || fail "expected all 106 closed tickets, got $line_count"
+    assert_nonempty_lines 106
 
     run_in_dir "$dir" "$TK" closed --limit 2
     assert_status 0
-    line_count=$(printf '%s\n' "$LAST_OUTPUT" | sed '/^$/d' | wc -l)
-    [[ "$line_count" -eq 2 ]] || fail "expected closed limit to apply after filtering"
+    assert_nonempty_lines 2
 
     rm -rf "$dir"
 }
