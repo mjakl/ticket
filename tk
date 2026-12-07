@@ -32,6 +32,8 @@ find_tickets_dir() {
     return 1
 }
 
+VALID_STATUSES="draft open in_progress closed"
+
 # Commands that can create .tickets if not found
 WRITE_COMMANDS="create init"
 
@@ -343,7 +345,7 @@ validate_ticket_file() {
         return 1
     fi
 
-    awk -v expected_id="$expected_id" '
+    awk -v expected_id="$expected_id" -v status_pattern="^(${VALID_STATUSES// /|})$" '
     function fail(message) {
         if (!failed) printf "Error: invalid ticket \047%s\047: %s\n", expected_id, message > "/dev/stderr"
         failed = 1
@@ -392,7 +394,7 @@ validate_ticket_file() {
 
         if (!canonical_id(fields["id"])) fail("id must be 6 lowercase letters or digits")
         if (fields["id"] != expected_id) fail("filename does not match frontmatter id " fields["id"])
-        if (fields["status"] != "open" && fields["status"] != "in_progress" && fields["status"] != "closed") fail("invalid status " fields["status"])
+        if (fields["status"] !~ status_pattern) fail("invalid status " fields["status"])
         if (fields["priority"] !~ /^[0-4]$/) fail("priority must be an integer from 0 to 4")
         if (fields["created"] == "") fail("created field cannot be empty")
         if (counts["parent"] == 1 && !canonical_id(fields["parent"])) fail("parent must be a 6-character ticket id")
@@ -789,7 +791,7 @@ cmd_init() {
 
 cmd_create() {
     local title="" description=""
-    local priority=2 parent=""
+    local priority=2 parent="" status=open
     local title_set=0
 
     # Parse and validate all arguments before creating the ticket store.
@@ -817,6 +819,10 @@ cmd_create() {
                 require_option_value "$1" "${2:-}" || { print_usage create >&2; return 1; }
                 priority="$2"
                 shift 2
+                ;;
+            --draft)
+                status=draft
+                shift
                 ;;
             --parent)
                 require_option_value "$1" "${2:-}" || { print_usage create >&2; return 1; }
@@ -888,7 +894,8 @@ cmd_create() {
     {
         printf '%s\n' '---'
         printf 'id: %s\n' "$id"
-        printf '%s\n' 'status: open' 'deps: []'
+        printf 'status: %s\n' "$status"
+        printf '%s\n' 'deps: []'
         printf 'created: %s\n' "$now"
         printf 'priority: %s\n' "$priority"
         [[ -n "$parent" ]] && printf 'parent: %s\n' "$parent"
@@ -1028,9 +1035,6 @@ cmd_update() {
     mv "$tmp" "$file"
     printf 'Updated %s\n' "$id"
 }
-
-# Valid statuses
-VALID_STATUSES="open in_progress closed"
 
 validate_status() {
     local status="$1"
@@ -2149,12 +2153,13 @@ Commands:
   create [title] [options] Create ticket, prints ID
     -d, --description      Description text, or '-' to read from stdin
     -p, --priority         Priority 0-4, 0=highest [default: 2]
+    --draft                Create a draft instead of an open ticket
     --parent               Parent ticket ID
-  update <id> [options]    Replace title, description, priority, or parent; keep notes
+  update <id> [options]    Replace title, description, priority, or parent; keep status and notes
   start <id>               Set status to in_progress
   close <id>               Set status to closed
   reopen <id>              Set status to open
-  status <id> <status>     Update status (open|in_progress|closed)
+  status <id> <status>     Update status (${VALID_STATUSES// /|})
   dep <id> <dep-id>        Add dependency (id depends on dep-id)
   dep tree [--full] [id]   Show dependency tree, optionally for one ticket
   undep <id> <dep-id>      Remove dependency
@@ -2164,7 +2169,7 @@ Commands:
   blocked                  List open/in-progress tickets with unresolved deps
   done                     Exit 0 when all tickets are closed, 1 otherwise
   closed [--limit N]       List recently closed tickets (default 20, by mtime)
-  prune                    Keep active tasks, their descendants, and references; delete the rest
+  prune                    Keep non-closed tickets, their descendants, and references; delete the rest
   delete <id>              Delete one unreferenced ticket
   show <id>                Display ticket
   add-note <id> [text]     Append timestamped note (or pipe via stdin)
@@ -2195,18 +2200,19 @@ EOF
             print_usage create
             cat << EOF
 
-Create an open ticket and print only its ID. The title defaults to "Untitled".
+Create a ticket (open by default) and print only its ID. The title defaults to "Untitled".
 
 Options:
   -d, --description <text>  Description text, or '-' to read from stdin
                              Use --description=<text> when text starts with '-'
   -p, --priority <0-4>      Priority, 0=highest [default: 2]
+  --draft                   Create a draft for work that still needs clarification
   --parent <id>             Parent ticket ID
   --                        End options (for titles starting with '-')
 
 Examples:
   $cmd create "Ship release notes"
-  $cmd create "Draft changelog" --parent abc123 -p 1
+  $cmd create "Clarify release scope" --draft --parent abc123 -p 1
   $cmd create -- "- follow-up"
 EOF
             ;;
@@ -2214,7 +2220,8 @@ EOF
             print_usage update
             cat << EOF
 
-Replace one or more fields atomically. Unspecified fields and notes are kept.
+Replace one or more fields atomically. Status, notes, and unspecified fields are kept.
+Use '$cmd status <id> open' to move a draft into the work queue.
 
 Options:
   -t, --title <title>       Nonblank, single-line title
@@ -2251,7 +2258,7 @@ EOF
             print_usage status
             cat << EOF
 
-Set a ticket's status explicitly. Valid statuses: open, in_progress, closed.
+Set a ticket's status explicitly. Valid statuses: ${VALID_STATUSES// /, }.
 Partial IDs are accepted when unambiguous; unchanged status is a successful no-op.
 
 Example:
@@ -2302,7 +2309,7 @@ EOF
 List tickets. Repeat --status to include multiple statuses.
 
 Options:
-  --status <status>  Filter by open, in_progress, or closed
+  --status <status>  Filter by status (${VALID_STATUSES// /, })
   --parent <id>      List descendants at any depth, excluding the parent
 
 Examples:
@@ -2315,7 +2322,7 @@ EOF
             cat << EOF
 
 Show the parent/child hierarchy. An ID selects its entire top-level tree.
-Repeat --status to include multiple statuses (open, in_progress, closed).
+Repeat --status to include multiple statuses (${VALID_STATUSES// /, }).
 Ancestors of matching tickets are shown for context; other branches are hidden.
 
 Examples:
@@ -2327,7 +2334,7 @@ EOF
             print_usage ready
             cat << EOF
 
-List open or in-progress tickets whose dependencies are resolved.
+List open or in-progress tickets whose dependencies are all closed.
 Use --parent to list descendants at any depth, excluding the parent.
 Dependencies outside the subtree still count.
 
@@ -2339,7 +2346,8 @@ EOF
             print_usage blocked
             cat << EOF
 
-List open or in-progress tickets with unresolved dependencies.
+List open or in-progress tickets with at least one non-closed dependency.
+A draft can block another ticket but is not itself listed.
 
 Example:
   $cmd blocked
@@ -2349,7 +2357,7 @@ EOF
             print_usage "done"
             cat << EOF
 
-Exit 0 when every ticket is closed; otherwise list unfinished tickets and exit 1.
+Exit 0 when every ticket is closed; otherwise list unfinished tickets (including drafts) and exit 1.
 
 Example:
   $cmd done
@@ -2372,7 +2380,7 @@ EOF
             print_usage prune
             cat << EOF
 
-Keep open and in-progress tickets and all their descendants. Follow parent and
+Keep non-closed tickets and all their descendants. Follow parent and
 dependency links from those tickets to retain their references. Delete the rest.
 
 Example:
