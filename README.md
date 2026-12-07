@@ -28,13 +28,14 @@ Commands:
   create [title] [options] Create ticket, prints ID
     -d, --description      Description text, or '-' to read from stdin
     -p, --priority         Priority 0-4, 0=highest [default: 2]
+    --draft                Create a draft instead of an open ticket
     --parent               Parent ticket ID
     --                     End options (for titles starting with '-')
-  update <id> [options]    Replace title, description, priority, or parent; keep notes
+  update <id> [options]    Replace title, description, priority, or parent; keep status and notes
   start <id>               Set status to in_progress
   close <id>               Set status to closed
   reopen <id>              Set status to open
-  status <id> <status>     Update status (open|in_progress|closed)
+  status <id> <status>     Update status (draft|open|in_progress|closed)
   dep <id> <dep-id>        Add dependency (id depends on dep-id)
   dep tree [--full] [id]   Show dependency tree, optionally for one ticket
   undep <id> <dep-id>      Remove dependency
@@ -44,7 +45,7 @@ Commands:
   blocked                  List open/in-progress tickets with unresolved deps
   done                     Exit 0 when all tickets are closed, 1 otherwise
   closed [--limit N]       List recently closed tickets (default 20, by mtime)
-  prune                    Keep active tasks, their descendants, and references; delete the rest
+  prune                    Keep non-closed tickets, their descendants, and references; delete the rest
   delete <id>              Delete one unreferenced ticket
   show <id>                Display ticket
   add-note <id> [text]     Append timestamped note (or pipe via stdin)
@@ -59,9 +60,11 @@ Examples:
   tk dep publish-id changelog-id   # publish is blocked by changelog
 ```
 
+Use `tk create "Title" --draft` for work that still needs clarification. Run `tk status <id> open` when it is ready to enter the work queue. Drafts appear in neither `tk ready` nor `tk blocked`, but a dependency on a draft blocks a ticket until that dependency is closed.
+
 Use `tk update <id> -t <title> -d <text> -p <0-4> --parent <id>` with just the fields you want to change. Use `--clear-parent` to detach a ticket, `-d ''` to clear its description, or `-d -` to replace it from stdin. Lines beginning with `## Notes` mark the preserved notes section.
 
-`tk tree [id]` shows the entire top-level tree containing the ID. Repeat `--status` on `tree` or `ls` to select multiple statuses (e.g. `--status open --status in_progress`); tree keeps ancestors for context. On `ls` and `ready`, `--parent <id>` selects descendants at any depth, excluding the parent. Dependencies outside this scope still count for readiness.
+`tk tree [id]` shows the entire top-level tree containing the ID. Repeat `--status` on `tree` or `ls` to select multiple statuses (e.g. `--status draft --status open`); tree keeps ancestors for context. On `ls` and `ready`, `--parent <id>` selects descendants at any depth, excluding the parent. Dependencies outside this scope still count for readiness.
 
 For longer descriptions or notes, use stdin to avoid shell quoting issues. Use `--description=<text>` for a description beginning with `-`, and `tk create -- "- title"` or `tk add-note <id> -- "- note"` for a title or note beginning with `-`:
 
@@ -97,7 +100,7 @@ The tests use temporary workspaces and exercise the CLI end-to-end, including ti
 - Queue-summary commands such as `list`, `ready`, `blocked`, `tree`, `closed`, and `done` behave like an empty queue when no ticket store exists
 - Supports literal partial ID matching using 1-6 lowercase letters or digits (e.g. `tk show 1a2` matches `1a2b3c`)
 - `dep tree` marks repeated dependencies as `(shared)` unless you use `--full`
-- `done` is useful in automation: it exits `0` when every ticket is `closed`, and `1` while any ticket remains `open` or `in_progress`
+- `done` is useful in automation: it exits `0` when every ticket is `closed`, and `1` while any ticket remains `draft`, `open`, or `in_progress`
 - `prune` keeps non-closed tickets and all their descendants, then follows dependency and parent links transitively from that set. Unreferenced, fully closed trees are removed in one pass
 - `delete` refuses to remove tickets that are still referenced via `deps` or `parent`
 - `undep` is idempotent when the dependency is already absent and can remove a stored dependency after its target file is gone

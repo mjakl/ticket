@@ -876,6 +876,106 @@ test_create_show_and_status_flow() {
     rm -rf "$dir"
 }
 
+test_draft_creation_and_transitions() {
+    local dir id cmd expected
+    dir=$(new_workspace)
+    write_ticket_file "$dir" root01 open Project
+
+    run_in_dir "$dir" "$TK" create --draft --parent root01 -d 'Needs clarification' -p 1 -- '- proposal'
+    assert_status 0
+    id="$LAST_OUTPUT"
+    run_in_dir "$dir" "$TK" show "$id"
+    assert_status 0
+    assert_contains 'status: draft'
+    assert_contains 'parent: root01'
+    assert_contains 'priority: 1'
+    assert_contains '# - proposal'
+    assert_contains 'Needs clarification'
+
+    run_in_dir "$dir" "$TK" update "$id" -t 'Revised proposal'
+    assert_status 0
+    run_in_dir "$dir" "$TK" show "$id"
+    assert_status 0
+    assert_contains 'status: draft'
+    assert_contains '# Revised proposal'
+
+    run_in_dir "$dir" "$TK" status "$id" open
+    assert_status 0
+    assert_contains "Updated $id -> open"
+    for cmd in reopen start close; do
+        run_in_dir "$dir" "$TK" status "$id" draft
+        assert_status 0
+        assert_contains "Updated $id -> draft"
+        run_in_dir "$dir" "$TK" "$cmd" "$id"
+        assert_status 0
+        case "$cmd" in
+            reopen) expected=open ;;
+            start) expected=in_progress ;;
+            close) expected=closed ;;
+        esac
+        run_in_dir "$dir" "$TK" show "$id"
+        assert_status 0
+        assert_contains "status: $expected"
+    done
+    rm -rf "$dir"
+}
+
+test_draft_queue_filters_and_dependencies() {
+    local dir cmd
+    dir=$(new_workspace)
+    write_ticket_file "$dir" idea01 draft Proposal
+    write_ticket_file "$dir" idea02 draft Outline '[idea01]'
+    write_ticket_file "$dir" task01 open Implement
+
+    run_in_dir "$dir" "$TK" dep task01 idea02
+    assert_status 0
+    run_in_dir "$dir" "$TK" dep tree task01
+    assert_status 0
+    assert_contains '[draft] - Outline'
+    assert_contains '[draft] - Proposal'
+
+    for cmd in ls tree; do
+        run_in_dir "$dir" "$TK" "$cmd" --status draft
+        assert_status 0
+        assert_nonempty_lines 2
+        assert_contains '[draft] - Outline'
+        assert_contains '[draft] - Proposal'
+        run_in_dir "$dir" "$TK" "$cmd" --status draft --status open
+        assert_status 0
+        assert_nonempty_lines 3
+        assert_contains '[open] - Implement'
+    done
+    run_in_dir "$dir" "$TK" ready
+    assert_status 0
+    assert_equals ''
+    run_in_dir "$dir" "$TK" blocked
+    assert_status 0
+    assert_nonempty_lines 1
+    assert_contains '[open] - Implement'
+    assert_contains '[idea02]'
+    rm -rf "$dir"
+}
+
+test_draft_remains_unfinished_after_prune() {
+    local dir
+    dir=$(new_workspace)
+    write_ticket_file "$dir" idea01 draft Proposal '[done01]'
+    write_ticket_file "$dir" done01 closed Research
+    write_ticket_file "$dir" done02 closed Unrelated
+
+    run_in_dir "$dir" "$TK" prune
+    assert_status 0
+    run_in_dir "$dir" "$TK" closed
+    assert_status 0
+    assert_nonempty_lines 1
+    assert_contains '[closed] - Research'
+    run_in_dir "$dir" "$TK" done
+    assert_status 1
+    assert_contains '[draft] - Proposal'
+    assert_not_contains 'Research'
+    rm -rf "$dir"
+}
+
 test_status_updates_are_true_noops() {
     local dir id file before after
     dir=$(new_workspace)
@@ -1658,6 +1758,9 @@ main() {
     run_test test_concurrent_writers_are_serialized
     run_test test_atomic_updates_preserve_permissions
     run_test test_create_show_and_status_flow
+    run_test test_draft_creation_and_transitions
+    run_test test_draft_queue_filters_and_dependencies
+    run_test test_draft_remains_unfinished_after_prune
     run_test test_status_updates_are_true_noops
     run_test test_dep_and_undep_flow
     run_test test_undep_repairs_dangling_dependency
