@@ -703,6 +703,7 @@ print_usage() {
     case "$topic" in
         init)     echo "Usage: $cmd init [--tracked]" ;;
         create)   echo "Usage: $cmd create [title] [options]" ;;
+        update)   echo "Usage: $cmd update <id> [options]" ;;
         start)    echo "Usage: $cmd start <id>" ;;
         close)    echo "Usage: $cmd close <id>" ;;
         reopen)   echo "Usage: $cmd reopen <id>" ;;
@@ -710,9 +711,9 @@ print_usage() {
         dep)      echo "Usage: $cmd dep <id> <dependency-id>" ;;
         dep-tree) echo "Usage: $cmd dep tree [--full] [id]" ;;
         undep)    echo "Usage: $cmd undep <id> <dependency-id>" ;;
-        list)     echo "Usage: $cmd list [--status <status>]..." ;;
-        tree)     echo "Usage: $cmd tree [id]" ;;
-        ready)    echo "Usage: $cmd ready" ;;
+        list)     echo "Usage: $cmd list [--status <status>]... [--parent <id>]" ;;
+        tree)     echo "Usage: $cmd tree [id] [--status <status>]..." ;;
+        ready)    echo "Usage: $cmd ready [--parent <id>]" ;;
         blocked)  echo "Usage: $cmd blocked" ;;
         done)     echo "Usage: $cmd done" ;;
         closed)   echo "Usage: $cmd closed [--limit <number>]" ;;
@@ -900,6 +901,132 @@ cmd_create() {
     mv "$tmp" "$file"
 
     printf '%s\n' "$id"
+}
+
+# Copy the ticket in sections so unchanged Markdown (especially notes) is not reserialized.
+rewrite_ticket() {
+    local title="$1" priority="$2" set_parent="$3" parent="$4" set_description="$5" description="$6"
+    local line found_parent=0
+    IFS= read -r line
+    printf '%s\n' "$line"
+    while IFS= read -r line; do
+        case "$line" in
+            priority:*) [[ -n "$priority" ]] && line="priority: $priority" ;;
+            parent:*)
+                found_parent=1
+                if (( set_parent )); then
+                    [[ -n "$parent" ]] || continue
+                    line="parent: $parent"
+                fi ;;
+            ---)
+                if (( set_parent && ! found_parent )) && [[ -n "$parent" ]]; then
+                    printf 'parent: %s\n' "$parent"
+                fi
+                printf '%s\n' "$line"
+                break ;;
+        esac
+        printf '%s\n' "$line"
+    done
+    if [[ -z "$title" && $set_description == 0 ]]; then cat; return; fi
+
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" == '# '* || "$line" == '## Notes'* ]] && break
+        printf '%s\n' "$line"
+    done
+    if [[ "$line" != '# '* ]]; then
+        echo 'Error: ticket body has no title before notes' >&2
+        return 1
+    fi
+    if [[ -n "$title" ]]; then line="# $title"; fi
+    printf '%s\n' "$line"
+    if (( ! set_description )); then cat; return; fi
+
+    printf '\n'
+    if [[ -n "$description" ]]; then printf '%s\n\n' "$description"; fi
+    while IFS= read -r line; do
+        if [[ "$line" == '## Notes'* ]]; then
+            printf '%s\n' "$line"
+            cat
+            return
+        fi
+    done
+    # A final notes heading without a newline must also survive verbatim.
+    if [[ "$line" == '## Notes'* ]]; then printf '%s' "$line"; fi
+}
+
+cmd_update() {
+    if [[ $# -eq 0 ]]; then print_usage update >&2; return 1; fi
+    if [[ "$1" == -* ]]; then print_argument_error update "Unknown option: $1"; return 1; fi
+    if [[ $# -eq 1 ]]; then print_argument_error update 'Error: specify at least one update option'; return 1; fi
+    local id="$1" title='' description='' priority='' parent='' set_description=0 set_parent=0
+    local option value
+    shift
+    while [[ $# -gt 0 ]]; do
+        option=${1%%=*}
+        case "$1" in
+            -t=*|--title=*|-d=*|--description=*) value=${1#*=} ;;
+            -t|--title|-d|--description|-p|--priority|--parent)
+                if [[ $# -eq 1 || ( "$2" == -* && "$2" != '-' ) ]]; then
+                    print_argument_error update "Error: $1 requires a value"
+                    return 1
+                fi
+                value=$2
+                if [[ ( "$option" == -d || "$option" == --description ) && "$value" == '-' ]]; then
+                    value=$(cat)
+                fi
+                shift ;;
+            --clear-parent) set_parent=1; parent=''; shift; continue ;;
+            -*) print_argument_error update "Unknown option: $1"; return 1 ;;
+            *) print_argument_error update "Unexpected argument: $1"; return 1 ;;
+        esac
+        case "$option" in
+            -t|--title)
+                if [[ "$value" != *[![:space:]]* || "$value" == *$'\n'* ]]; then
+                    print_argument_error update 'Error: title must be a nonblank single line'
+                    return 1
+                fi
+                title=$value ;;
+            -d|--description) set_description=1; description=$value ;;
+            -p|--priority) validate_priority "$value" || return 1; priority=$value ;;
+            --parent) require_option_value "$option" "$value" || return 1; set_parent=1; parent=$value ;;
+        esac
+        shift
+    done
+    if [[ $'\n'$description == *$'\n## Notes'* ]]; then
+        print_argument_error update "Error: lines beginning with '## Notes' are reserved for notes"
+        return 1
+    fi
+
+    acquire_store_lock || return 1
+    validate_store strict || return 1
+    local file parent_file ancestor tmp
+    file=$(ticket_path "$id") || return 1
+    id=${file##*/}; id=${id%.md}
+    if [[ -n "$parent" ]]; then
+        parent_file=$(ticket_path "$parent") || return 1
+        parent=${parent_file##*/}; parent=${parent%.md}
+        if [[ "$id" == "$parent" ]]; then
+            echo 'Error: a ticket cannot parent itself' >&2
+            return 1
+        fi
+        local -A visited=()
+        ancestor=$parent
+        while [[ -n "$ancestor" ]]; do
+            if [[ "$ancestor" == "$id" || -n ${visited[$ancestor]:-} ]]; then
+                printf 'Error: parent link would form or join a cycle: %s -> %s\n' "$id" "$parent" >&2
+                return 1
+            fi
+            visited[$ancestor]=1
+            ancestor=$(yaml_field "$TICKETS_DIR/$ancestor.md" parent) || return 1
+        done
+    fi
+    new_store_temp || return 1
+    tmp=$STORE_LAST_TEMP
+    rewrite_ticket "$title" "$priority" "$set_parent" "$parent" "$set_description" "$description" < "$file" > "$tmp"
+    validate_ticket_file "$tmp" "$id" || return 1
+    preserve_ticket_mode "$file" "$tmp"
+    mv "$tmp" "$file"
+    printf 'Updated %s\n' "$id"
 }
 
 # Valid statuses
@@ -1185,103 +1312,47 @@ cmd_dep() {
     echo "Added dependency: $(basename "$file" .md) -> $dep_id"
 }
 
-cmd_ls() {
-    local status_filter="" status_value
+cmd_queue() {
+    local view="$1" root_id status_filter='' option value root_file
+    shift
     while [[ $# -gt 0 ]]; do
-        case "$1" in
-            --status=*)
-                status_value="${1#--status=}"
-                if [[ -z "$status_value" ]]; then
-                    echo "Error: --status requires a value" >&2
-                    print_usage list >&2
-                    return 1
-                fi
-                validate_status "$status_value" || return 1
-                status_filter="${status_filter:+$status_filter }$status_value"
-                shift
-                ;;
-            --status)
-                if [[ -z "${2:-}" || "${2:-}" == -* ]]; then
-                    echo "Error: --status requires a value" >&2
-                    print_usage list >&2
-                    return 1
-                fi
-                status_value="$2"
-                validate_status "$status_value" || return 1
-                status_filter="${status_filter:+$status_filter }$status_value"
-                shift 2
-                ;;
-            -*)
-                print_argument_error list "Unknown option: $1"
-                return 1
-                ;;
-            *)
-                print_argument_error list "Unexpected argument: $1"
-                return 1
-                ;;
+        option=${1%%=*}
+        case "$view:$1" in
+            list:--status=*|tree:--status=*|list:--parent=*|ready:--parent=*) value=${1#*=} ;;
+            list:--status|tree:--status|list:--parent|ready:--parent)
+                value=${2:-}
+                [[ "$value" == -* ]] && value=''
+                [[ $# -gt 1 ]] && shift ;;
+            *:-*) print_argument_error "$view" "Unknown option: $1"; return 1 ;;
+            tree:*)
+                if [[ ${root_id+x} ]]; then print_argument_error tree "Unexpected argument: $1"; return 1; fi
+                root_id=$1
+                shift; continue ;;
+            *) print_argument_error "$view" "Unexpected argument: $1"; return 1 ;;
         esac
+        if [[ -z "$value" ]]; then print_argument_error "$view" "Error: $option requires a value"; return 1; fi
+        if [[ "$option" == --status ]]; then
+            validate_status "$value" || return 1
+            status_filter="${status_filter:+$status_filter }$value"
+        else
+            if [[ ${root_id+x} ]]; then print_argument_error "$view" 'Error: specify only one --parent'; return 1; fi
+            root_id=$value
+        fi
+        shift
     done
 
+    if [[ ${root_id+x} ]]; then
+        root_file=$(ticket_path "$root_id") || return 1
+        root_id=${root_file##*/}; root_id=${root_id%.md}
+    fi
     load_ticket_files
     [[ ${#TICKET_FILES[@]} -eq 0 ]] && return 0
 
-    awk -v status_filter="$status_filter" '
-    BEGIN { FS=": "; in_front=0 }
-    FNR==1 {
-        if (prev_file) emit()
-        id=""; status=""; title=""; deps=""; in_front=0
-        prev_file=FILENAME
-    }
-    FNR == 1 && /^---$/ { in_front = 1; next }
-    in_front && /^---$/ { in_front = 0; next }
-    in_front && /^id:/ { id = $2 }
-    in_front && /^status:/ { status = $2 }
-    in_front && /^deps:/ {
-        deps = $2
-        gsub(/[\[\] ]/, "", deps)
-    }
-    !in_front && /^# / && title == "" { title = substr($0, 3) }
-    END { if (prev_file) emit() }
-    function status_matches() {
-        return status_filter == "" || index(" " status_filter " ", " " status " ") > 0
-    }
-    function emit() {
-        if (id != "" && status_matches()) {
-            deps_display = (deps != "") ? "[" deps "]" : "[]"
-            gsub(/,/, ", ", deps_display)
-            dep_str = (deps_display != "[]") ? " <- " deps_display : ""
-            printf "%-8s [%s] - %s%s\n", id, status, title, dep_str
-        }
-    }
-    ' "${TICKET_FILES[@]}"
-}
-
-cmd_tree() {
-    local root_id=""
-
-    if [[ $# -gt 1 ]]; then
-        print_argument_error tree "Unexpected argument: $2"
-        return 1
-    fi
-
-    if [[ $# -eq 1 ]]; then
-        if [[ "$1" == -* ]]; then
-            print_argument_error tree "Unknown option: $1"
-            return 1
-        fi
-        local root_file
-        root_file=$(ticket_path "$1") || return 1
-        root_id=$(basename "$root_file" .md)
-    fi
-
-    load_ticket_files
-    [[ ${#TICKET_FILES[@]} -eq 0 ]] && return 0
-
-    awk -v target="$root_id" '
-    BEGIN { FS=": "; in_front=0 }
+    awk -v view="$view" -v target="${root_id:-}" -v status_filter="$status_filter" '
+    BEGIN { FS=": " }
     FNR==1 {
         if (prev_file) store()
-        id=""; status=""; title=""; parent=""; in_front=0
+        id=""; status=""; title=""; parent=""; deps=""; priority=""; in_front=0
         prev_file=FILENAME
     }
     FNR == 1 && /^---$/ { in_front = 1; next }
@@ -1289,21 +1360,67 @@ cmd_tree() {
     in_front && /^id:/ { id = $2 }
     in_front && /^status:/ { status = $2 }
     in_front && /^parent:/ { parent = $2 }
+    in_front && /^priority:/ { priority = $2 }
+    in_front && /^deps:/ { deps = $2; gsub(/[\[\] ]/, "", deps) }
     !in_front && /^# / && title == "" { title = substr($0, 3) }
     function store() {
-        if (id != "") {
-            statuses[id] = status
-            titles[id] = title
-            parents[id] = parent
-            child_count[parent]++
-            children[parent, child_count[parent]] = id
+        if (id == "") return
+        order[++count] = id
+        statuses[id] = status
+        titles[id] = title
+        parents[id] = parent
+        deps_raw[id] = deps
+        priorities[id] = (priority != "") ? priority : 2
+        children[parent, ++child_count[parent]] = id
+    }
+    function matches(id) {
+        return !status_filter || index(" " status_filter " ", " " statuses[id] " ") > 0
+    }
+    function mark_subtree(root,    head, tail, queue, id, i, child) {
+        queue[++tail] = root
+        scoped[root] = 1
+        while (head < tail) {
+            id = queue[++head]
+            for (i = 1; i <= child_count[id]; i++) {
+                child = children[id, i]
+                if (!(child in scoped)) { scoped[child] = 1; queue[++tail] = child }
+            }
         }
+        delete scoped[root]
+    }
+    function is_ready(id,    i, n, dep) {
+        if (statuses[id] != "open" && statuses[id] != "in_progress") return 0
+        n = split(deps_raw[id], dep, ",")
+        for (i = 1; i <= n; i++) if (dep[i] != "" && statuses[dep[i]] != "closed") return 0
+        return 1
+    }
+    function print_queue(    i, id, deps, n, ready_ids) {
+        if (target != "") mark_subtree(target)
+        for (i = 1; i <= count; i++) {
+            id = order[i]
+            if (target != "" && !(id in scoped)) continue
+            if (view == "list" && matches(id)) {
+                deps = deps_raw[id]; gsub(/,/, ", ", deps)
+                printf "%-8s [%s] - %s%s\n", id, statuses[id], titles[id], (deps != "" ? " <- [" deps "]" : "")
+            } else if (view == "ready" && is_ready(id)) {
+                ready_ids[++n] = id
+            }
+        }
+        sort_values(ready_ids, n)
+        for (i = 1; i <= n; i++) {
+            id = ready_ids[i]
+            printf "%-8s [P%s][%s] - %s\n", id, priorities[id], statuses[id], titles[id]
+        }
+    }
+    function comes_after(a, b) {
+        if (view == "ready" && priorities[a] != priorities[b]) return priorities[a] > priorities[b]
+        return a > b
     }
     function sort_values(arr, n,    i, j, tmp) {
         for (i = 2; i <= n; i++) {
             tmp = arr[i]
             j = i - 1
-            while (j >= 1 && arr[j] > tmp) {
+            while (j >= 1 && comes_after(arr[j], tmp)) {
                 arr[j + 1] = arr[j]
                 j--
             }
@@ -1311,7 +1428,7 @@ cmd_tree() {
         }
     }
     function print_node(id, prefix, connector, is_last, path,    i, n, child, arr, child_prefix) {
-        if (!(id in statuses)) return
+        if (!(id in visible)) return
         if (index(path, ":" id ":") > 0) {
             printf "%s%s%-8s [%s] - %s (cycle)\n", prefix, connector, id, statuses[id], titles[id]
             return
@@ -1323,7 +1440,7 @@ cmd_tree() {
         n = 0
         for (i = 1; i <= child_count[id]; i++) {
             child = children[id, i]
-            if (child != "") arr[++n] = child
+            if (child in visible) arr[++n] = child
         }
         if (n == 0) return
 
@@ -1339,6 +1456,16 @@ cmd_tree() {
     END {
         if (prev_file) store()
 
+        if (view != "tree") { print_queue(); exit }
+        # Keep paths to matches, including ancestors with a different status.
+        for (id in statuses) {
+            if (!matches(id)) continue
+            node = id
+            while ((node in statuses) && !(node in visible)) {
+                visible[node] = 1
+                node = parents[node]
+            }
+        }
         if (target != "") {
             root = target
             while ((root in parents) && parents[root] != "" && (parents[root] in statuses) && !(parents[root] in seen_up)) {
@@ -1350,7 +1477,7 @@ cmd_tree() {
         }
 
         root_count = 0
-        for (id in statuses) {
+        for (id in visible) {
             if (parents[id] == "" || !(parents[id] in statuses)) {
                 roots[++root_count] = id
             }
@@ -1362,91 +1489,12 @@ cmd_tree() {
         }
 
         extra_count = 0
-        for (id in statuses) {
+        for (id in visible) {
             if (!(id in printed)) extras[++extra_count] = id
         }
         sort_values(extras, extra_count)
         for (i = 1; i <= extra_count; i++) {
             if (!(extras[i] in printed)) print_node(extras[i], "", "", 1, ":")
-        }
-    }
-    ' "${TICKET_FILES[@]}"
-}
-
-cmd_ready() {
-    if [[ $# -gt 0 ]]; then
-        if [[ "$1" == -* ]]; then
-            print_argument_error ready "Unknown option: $1"
-        else
-            print_argument_error ready "Unexpected argument: $1"
-        fi
-        return 1
-    fi
-
-    load_ticket_files
-    [[ ${#TICKET_FILES[@]} -eq 0 ]] && return 0
-
-    awk '
-    BEGIN { FS=": "; in_front=0; sep=sprintf("%c", 31) }
-    FNR==1 {
-        if (prev_file) store()
-        id=""; status=""; title=""; deps=""; priority=""; in_front=0
-        prev_file=FILENAME
-    }
-    FNR == 1 && /^---$/ { in_front = 1; next }
-    in_front && /^---$/ { in_front = 0; next }
-    in_front && /^id:/ { id = $2 }
-    in_front && /^status:/ { status = $2 }
-    in_front && /^priority:/ { priority = $2 }
-    in_front && /^deps:/ {
-        deps = $2
-        gsub(/[\[\] ]/, "", deps)
-    }
-    !in_front && /^# / && title == "" { title = substr($0, 3) }
-    function store() {
-        if (id != "") {
-            statuses[id] = status
-            titles[id] = title
-            deps_raw[id] = deps
-            priorities[id] = (priority != "") ? priority : 2
-        }
-    }
-    END {
-        if (prev_file) store()
-        for (id in statuses) {
-            status = statuses[id]
-            if (status != "open" && status != "in_progress") continue
-
-            deps = deps_raw[id]
-            ready = 1
-            if (deps != "") {
-                n = split(deps, arr, ",")
-                for (i = 1; i <= n; i++) {
-                    dep = arr[i]
-                    if (dep != "" && statuses[dep] != "closed") {
-                        ready = 0
-                        break
-                    }
-                }
-            }
-            if (ready) {
-                output[++count] = priorities[id] sep id sep status sep titles[id]
-            }
-        }
-
-        for (i = 1; i <= count; i++) {
-            for (j = i + 1; j <= count; j++) {
-                split(output[i], a, sep)
-                split(output[j], b, sep)
-                if (a[1] > b[1] || (a[1] == b[1] && a[2] > b[2])) {
-                    tmp = output[i]; output[i] = output[j]; output[j] = tmp
-                }
-            }
-        }
-
-        for (i = 1; i <= count; i++) {
-            split(output[i], f, sep)
-            printf "%-8s [P%s][%s] - %s\n", f[2], f[1], f[3], f[4]
         }
     }
     ' "${TICKET_FILES[@]}"
@@ -1589,26 +1637,6 @@ cmd_closed() {
     ' "${files[@]}"
 }
 
-ticket_outgoing_refs() {
-    local file="$1"
-    local parent deps dep_id
-
-    parent=$(yaml_field "$file" "parent") || return 1
-    [[ -n "$parent" ]] && printf '%s\n' "$parent"
-
-    deps=$(yaml_field "$file" "deps") || return 1
-    deps="${deps#[}"
-    deps="${deps%]}"
-    deps="${deps// /}"
-    [[ -z "$deps" ]] && return 0
-
-    local -a dep_ids
-    IFS=',' read -r -a dep_ids <<< "$deps"
-    for dep_id in "${dep_ids[@]}"; do
-        [[ -n "$dep_id" ]] && printf '%s\n' "$dep_id"
-    done
-}
-
 cmd_prune() {
     if [[ $# -gt 0 ]]; then
         if [[ "$1" == -* ]]; then
@@ -1627,9 +1655,9 @@ cmd_prune() {
         return 0
     }
 
-    local -A file_by_id=() reachable=()
+    local -A file_by_id=() reachable=() children=() refs=() in_tree=()
     local -a closed_ids=() queue=()
-    local file id status current ref_id outgoing_refs
+    local file id status current ref_id parent deps
     local head=0 count=0 retained=0
 
     for file in "${TICKET_FILES[@]}"; do
@@ -1637,6 +1665,11 @@ cmd_prune() {
         id=${id%.md}
         status=$(yaml_field "$file" "status")
         file_by_id["$id"]="$file"
+        parent=$(yaml_field "$file" parent) || return 1
+        deps=$(yaml_field "$file" deps) || return 1
+        # All entries are validated IDs; store adjacency lists separated by spaces.
+        refs[$id]="$parent $(dependency_values "$deps")"
+        if [[ -n "$parent" ]]; then children[$parent]+=" $id"; fi
         if [[ "$status" == "closed" ]]; then
             closed_ids+=("$id")
         else
@@ -1649,6 +1682,17 @@ cmd_prune() {
         return 0
     }
 
+    # Descend only from active tasks, not from a closed dependency or ancestor
+    # that the reference walk happens to retain.
+    while [[ $head -lt ${#queue[@]} ]]; do
+        current="${queue[$head]}"
+        ((head += 1))
+        [[ -n ${in_tree[$current]:-} ]] && continue
+        in_tree[$current]=1
+        for ref_id in ${children[$current]:-}; do queue+=("$ref_id"); done
+    done
+
+    head=0
     while [[ $head -lt ${#queue[@]} ]]; do
         current="${queue[$head]}"
         ((head += 1))
@@ -1656,14 +1700,7 @@ cmd_prune() {
         [[ -n "${reachable[$current]:-}" ]] && continue
         reachable["$current"]=1
 
-        file="${file_by_id[$current]:-}"
-        [[ -z "$file" ]] && continue
-
-        outgoing_refs=$(ticket_outgoing_refs "$file") || return 1
-        while IFS= read -r ref_id; do
-            [[ -z "$ref_id" || -z "${file_by_id[$ref_id]:-}" || -n "${reachable[$ref_id]:-}" ]] && continue
-            queue+=("$ref_id")
-        done <<< "$outgoing_refs"
+        for ref_id in ${refs[$current]}; do queue+=("$ref_id"); done
     done
 
     for id in "${closed_ids[@]}"; do
@@ -2113,6 +2150,7 @@ Commands:
     -d, --description      Description text, or '-' to read from stdin
     -p, --priority         Priority 0-4, 0=highest [default: 2]
     --parent               Parent ticket ID
+  update <id> [options]    Replace title, description, priority, or parent; keep notes
   start <id>               Set status to in_progress
   close <id>               Set status to closed
   reopen <id>              Set status to open
@@ -2120,13 +2158,13 @@ Commands:
   dep <id> <dep-id>        Add dependency (id depends on dep-id)
   dep tree [--full] [id]   Show dependency tree, optionally for one ticket
   undep <id> <dep-id>      Remove dependency
-  ls|list [--status X]     List tickets
-  tree [id]                Show tickets in parent/child hierarchy
-  ready                    List open/in-progress tickets with deps resolved
+  ls|list [--status X]... [--parent ID]  List tickets, optionally just descendants of ID
+  tree [id] [--status X]...              Show matching tickets and their ancestors
+  ready [--parent ID]      List open/in-progress tickets with deps resolved
   blocked                  List open/in-progress tickets with unresolved deps
   done                     Exit 0 when all tickets are closed, 1 otherwise
   closed [--limit N]       List recently closed tickets (default 20, by mtime)
-  prune                    Delete closed tickets not reachable from non-closed tickets
+  prune                    Keep active tasks, their descendants, and references; delete the rest
   delete <id>              Delete one unreferenced ticket
   show <id>                Display ticket
   add-note <id> [text]     Append timestamped note (or pipe via stdin)
@@ -2170,6 +2208,26 @@ Examples:
   $cmd create "Ship release notes"
   $cmd create "Draft changelog" --parent abc123 -p 1
   $cmd create -- "- follow-up"
+EOF
+            ;;
+        update)
+            print_usage update
+            cat << EOF
+
+Replace one or more fields atomically. Unspecified fields and notes are kept.
+
+Options:
+  -t, --title <title>       Nonblank, single-line title
+  -d, --description <text>  Replace description; '-' reads stdin, '' clears it
+  -p, --priority <0-4>      Priority, 0=highest
+  --parent <id>             Set or change the parent (cycles are rejected)
+  --clear-parent            Remove the parent link
+
+Use --title=<title> or --description=<text> for text starting with '-'.
+Lines beginning with '## Notes' mark the notes section, not description text.
+
+Example:
+  $cmd update abc123 -t "Draft final release notes" -p 1
 EOF
             ;;
         start|close|reopen)
@@ -2245,6 +2303,7 @@ List tickets. Repeat --status to include multiple statuses.
 
 Options:
   --status <status>  Filter by open, in_progress, or closed
+  --parent <id>      List descendants at any depth, excluding the parent
 
 Examples:
   $cmd list
@@ -2255,7 +2314,9 @@ EOF
             print_usage tree
             cat << EOF
 
-Show tickets in their parent/child hierarchy, optionally focused on one ticket.
+Show the parent/child hierarchy. An ID selects its entire top-level tree.
+Repeat --status to include multiple statuses (open, in_progress, closed).
+Ancestors of matching tickets are shown for context; other branches are hidden.
 
 Examples:
   $cmd tree
@@ -2267,6 +2328,8 @@ EOF
             cat << EOF
 
 List open or in-progress tickets whose dependencies are resolved.
+Use --parent to list descendants at any depth, excluding the parent.
+Dependencies outside the subtree still count.
 
 Example:
   $cmd ready
@@ -2309,7 +2372,8 @@ EOF
             print_usage prune
             cat << EOF
 
-Delete closed tickets that are not reachable from any non-closed ticket.
+Keep open and in-progress tickets and all their descendants. Follow parent and
+dependency links from those tickets to retain their references. Delete the rest.
 
 Example:
   $cmd prune
@@ -2395,7 +2459,7 @@ fi
 
 # Reject unknown commands before help dispatch or ticket-store discovery.
 case "${1:-}" in
-    ""|init|create|start|close|reopen|status|dep|undep|ls|list|tree|ready|blocked|done|closed|prune|delete|show|add-note) ;;
+    ""|init|create|update|start|close|reopen|status|dep|undep|ls|list|tree|ready|blocked|done|closed|prune|delete|show|add-note) ;;
     *)
         printf 'Unknown command: %s\n' "$1" >&2
         cmd_help >&2
@@ -2432,15 +2496,15 @@ esac
 case "${1:-help}" in
     init)   shift; cmd_init "$@" ;;
     create) shift; cmd_create "$@" ;;
+    update) shift; cmd_update "$@" ;;
     start)  shift; cmd_start "$@" ;;
     close)  shift; cmd_close "$@" ;;
     reopen) shift; cmd_reopen "$@" ;;
     status) shift; cmd_status "$@" ;;
     dep)    shift; cmd_dep "$@" ;;
     undep)  shift; cmd_undep "$@" ;;
-    ls|list) shift; cmd_ls "$@" ;;
-    tree)   shift; cmd_tree "$@" ;;
-    ready)  shift; cmd_ready "$@" ;;
+    ls|list) shift; cmd_queue list "$@" ;;
+    tree|ready) view=$1; shift; cmd_queue "$view" "$@" ;;
     blocked) shift; cmd_blocked "$@" ;;
     done)   shift; cmd_done "$@" ;;
     closed) shift; cmd_closed "$@" ;;

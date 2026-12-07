@@ -30,6 +30,7 @@ Commands:
     -p, --priority         Priority 0-4, 0=highest [default: 2]
     --parent               Parent ticket ID
     --                     End options (for titles starting with '-')
+  update <id> [options]    Replace title, description, priority, or parent; keep notes
   start <id>               Set status to in_progress
   close <id>               Set status to closed
   reopen <id>              Set status to open
@@ -37,13 +38,13 @@ Commands:
   dep <id> <dep-id>        Add dependency (id depends on dep-id)
   dep tree [--full] [id]   Show dependency tree, optionally for one ticket
   undep <id> <dep-id>      Remove dependency
-  ls|list [--status X]     List tickets
-  tree [id]                Show tickets in parent/child hierarchy
-  ready                    List open/in-progress tickets with deps resolved
+  ls|list [--status X]... [--parent ID]  List tickets, optionally just descendants of ID
+  tree [id] [--status X]...              Show matching tickets and their ancestors
+  ready [--parent ID]      List open/in-progress tickets with deps resolved
   blocked                  List open/in-progress tickets with unresolved deps
   done                     Exit 0 when all tickets are closed, 1 otherwise
   closed [--limit N]       List recently closed tickets (default 20, by mtime)
-  prune                    Delete closed tickets not reachable from non-closed tickets
+  prune                    Keep active tasks, their descendants, and references; delete the rest
   delete <id>              Delete one unreferenced ticket
   show <id>                Display ticket
   add-note <id> [text]     Append timestamped note (or pipe via stdin)
@@ -57,6 +58,10 @@ Examples:
   tk create "Publish GitHub release" --parent abc123
   tk dep publish-id changelog-id   # publish is blocked by changelog
 ```
+
+Use `tk update <id> -t <title> -d <text> -p <0-4> --parent <id>` with just the fields you want to change. Use `--clear-parent` to detach a ticket, `-d ''` to clear its description, or `-d -` to replace it from stdin. Lines beginning with `## Notes` mark the preserved notes section.
+
+`tk tree [id]` shows the entire top-level tree containing the ID. Repeat `--status` on `tree` or `ls` to select multiple statuses (e.g. `--status open --status in_progress`); tree keeps ancestors for context. On `ls` and `ready`, `--parent <id>` selects descendants at any depth, excluding the parent. Dependencies outside this scope still count for readiness.
 
 For longer descriptions or notes, use stdin to avoid shell quoting issues. Use `--description=<text>` for a description beginning with `-`, and `tk create -- "- title"` or `tk add-note <id> -- "- note"` for a title or note beginning with `-`:
 
@@ -93,7 +98,7 @@ The tests use temporary workspaces and exercise the CLI end-to-end, including ti
 - Supports literal partial ID matching using 1-6 lowercase letters or digits (e.g. `tk show 1a2` matches `1a2b3c`)
 - `dep tree` marks repeated dependencies as `(shared)` unless you use `--full`
 - `done` is useful in automation: it exits `0` when every ticket is `closed`, and `1` while any ticket remains `open` or `in_progress`
-- `prune` removes closed-only dependency/parent chains in one pass, but still retains closed tickets that are reachable from non-closed tickets
+- `prune` keeps non-closed tickets and all their descendants, then follows dependency and parent links transitively from that set. Unreferenced, fully closed trees are removed in one pass
 - `delete` refuses to remove tickets that are still referenced via `deps` or `parent`
 - `undep` is idempotent when the dependency is already absent and can remove a stored dependency after its target file is gone
 - Mutating commands use a store-wide writer lock, wait briefly for another writer, recover locks from dead owners, and fail clearly if the store remains busy; after an interrupted stale-lock recovery, remove `.tickets/.lock.reaper` only after confirming no writer is active

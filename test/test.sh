@@ -1094,6 +1094,187 @@ test_prune_keeps_reachable_closed_tickets() {
     rm -rf "$dir"
 }
 
+test_update_rewrites_fields_and_preserves_notes() {
+    local dir file notes
+    dir=$(new_workspace)
+    write_ticket_file "$dir" task01 open Before
+    write_ticket_file "$dir" root01 open First
+    write_ticket_file "$dir" root02 open Second
+    file="$dir/.tickets/task01.md"
+    notes="$dir/notes"
+    printf '\nOld description\n---\npriority: 4\n\n' >> "$file"
+    printf '## Notes\n\n**timestamp**\n\n# Keep me\n---\npriority: 3\n\n  literal \\n  \n\n' > "$notes"
+    cat "$notes" >> "$file"
+    chmod 640 "$file"
+
+    run_in_dir "$dir" "$TK" update task -t 'After \\ edits' -d 'Revised inline' -p 0 --parent root01
+    assert_status 0
+    assert_contains 'Updated task01'
+    [[ $(file_mode "$file") == 640 ]] || fail 'update changed ticket permissions'
+    write_ticket_file "$dir/expected" task01 open 'After \\ edits' '[]' 0 root01
+    printf '\nRevised inline\n\n' >> "$dir/expected/.tickets/task01.md"
+    cat "$notes" >> "$dir/expected/.tickets/task01.md"
+    cmp -s "$file" "$dir/expected/.tickets/task01.md" || fail 'update did not replace only the requested fields'
+
+    run_in_dir "$dir" "$TK" update task01 --description - --parent root02 <<< $'Line one\n# Another heading\n---\nparent: root01'
+    assert_status 0
+    write_ticket_file "$dir/expected" task01 open 'After \\ edits' '[]' 0 root02
+    printf '\nLine one\n# Another heading\n---\nparent: root01\n\n' >> "$dir/expected/.tickets/task01.md"
+    cat "$notes" >> "$dir/expected/.tickets/task01.md"
+    cmp -s "$file" "$dir/expected/.tickets/task01.md" || fail 'stdin description or reparenting corrupted ticket'
+
+    run_in_dir "$dir" "$TK" update task01 --clear-parent
+    assert_status 0
+    write_ticket_file "$dir/expected" task01 open 'After \\ edits' '[]' 0
+    printf '\nLine one\n# Another heading\n---\nparent: root01\n\n' >> "$dir/expected/.tickets/task01.md"
+    cat "$notes" >> "$dir/expected/.tickets/task01.md"
+    cmp -s "$file" "$dir/expected/.tickets/task01.md" || fail 'metadata-only update changed Markdown'
+
+    run_in_dir "$dir" "$TK" update task01 -d ''
+    assert_status 0
+    write_ticket_file "$dir/expected" task01 open 'After \\ edits' '[]' 0
+    printf '\n' >> "$dir/expected/.tickets/task01.md"
+    cat "$notes" >> "$dir/expected/.tickets/task01.md"
+    cmp -s "$file" "$dir/expected/.tickets/task01.md" || fail 'clearing description damaged ticket'
+    rm -rf "$dir"
+}
+
+test_update_rejects_invalid_edits_atomically() {
+    local dir file
+    dir=$(new_workspace)
+    write_ticket_file "$dir" root01 open Root
+    write_ticket_file "$dir" kid001 closed Child '[]' 2 root01
+    write_ticket_file "$dir" leaf01 open Leaf '[]' 2 kid001
+    file="$dir/.tickets/root01.md"
+    cp "$file" "$dir/before"
+    run_in_dir "$dir" "$TK" update root01
+    assert_status 1
+    assert_contains 'Usage: tk update'
+    run_in_dir "$dir" "$TK" update root01 -t '   '
+    assert_status 1
+    run_in_dir "$dir" "$TK" update root01 --title=
+    assert_status 1
+    assert_contains 'nonblank'
+    run_in_dir "$dir" "$TK" update root01 -d $'Text\n## Notes\nAmbiguous boundary'
+    assert_status 1
+    assert_contains 'reserved for notes'
+    run_in_dir "$dir" "$TK" update root01 -d
+    assert_status 1
+    assert_contains '-d requires a value'
+    run_in_dir "$dir" "$TK" update root01 --unknown
+    assert_status 1
+    assert_contains 'Unknown option: --unknown'
+    run_in_dir "$dir" "$TK" update root01 -p 5
+    assert_status 1
+    assert_contains "invalid priority '5'"
+    run_in_dir "$dir" "$TK" update root -t New --parent root01
+    assert_status 1
+    assert_contains 'itself'
+    run_in_dir "$dir" "$TK" update root -t New --parent leaf
+    assert_status 1
+    assert_contains 'cycle'
+    run_in_dir "$dir" "$TK" update root -p 1 --parent absent
+    assert_status 1
+    assert_contains "ticket 'absent' not found"
+    run_in_dir "$dir" "$TK" update root -p 1 -d $'bad\r\nline'
+    assert_status 1
+    assert_contains 'CRLF'
+    mkdir "$dir/.tickets/.lock"
+    run_in_dir "$dir" "$TK" update root -t New
+    assert_status 1
+    assert_contains 'invalid ticket-store lock'
+    cmp -s "$file" "$dir/before" || fail 'rejected update partially changed ticket'
+    rm -rf "$dir"
+}
+
+test_prune_retains_descendants_and_their_references() {
+    local dir status
+    dir=$(new_workspace)
+    for status in open in_progress; do
+        write_ticket_file "$dir" old001 closed Ancestor
+        write_ticket_file "$dir" root01 "$status" Root '[]' 2 old001
+        write_ticket_file "$dir" kid001 closed Child '[]' 2 root01
+        write_ticket_file "$dir" leaf01 closed Leaf '[dep001]' 2 kid001
+        write_ticket_file "$dir" dep001 closed Dependency
+        write_ticket_file "$dir" oth001 closed 'Child of retained dependency' '[]' 2 dep001
+        run_in_dir "$dir" "$TK" prune
+        assert_status 0
+        assert_contains 'Retained 4 closed ticket(s)'
+        assert_contains 'Pruned oth001'
+        run_in_dir "$dir" "$TK" close root01
+        assert_status 0
+        run_in_dir "$dir" "$TK" prune
+        assert_status 0
+        assert_contains 'Pruned 5 ticket(s)'
+        run_in_dir "$dir" "$TK" ls
+        assert_status 0
+        assert_equals ''
+    done
+    rm -rf "$dir"
+}
+
+test_project_queue_filters() {
+    local dir cmd
+    dir=$(new_workspace)
+    write_ticket_file "$dir" root01 in_progress Project
+    write_ticket_file "$dir" kid001 closed Child '[]' 2 root01
+    write_ticket_file "$dir" leaf01 open Leaf '[ext001]' 1 kid001
+    write_ticket_file "$dir" leaf02 open Blocked '[oth001]' 0 root01
+    write_ticket_file "$dir" done01 closed Done '[]' 2 root01
+    write_ticket_file "$dir" oth001 open Other
+    write_ticket_file "$dir" ext001 closed External
+
+    run_in_dir "$dir" "$TK" tree kid001
+    assert_status 0
+    assert_nonempty_lines 5
+    assert_contains 'done01'
+    assert_contains 'root01'
+    run_in_dir "$dir" "$TK" tree --status=open leaf01 --status in_progress
+    assert_status 0
+    assert_nonempty_lines 4
+    assert_contains 'root01'
+    assert_contains '├── kid001'
+    assert_contains '│   └── leaf01'
+    assert_contains '└── leaf02'
+    run_in_dir "$dir" "$TK" tree oth001 --status closed
+    assert_status 0
+    assert_equals ''
+    run_in_dir "$dir" "$TK" tree absent --status open
+    assert_status 1
+    assert_contains "ticket 'absent' not found"
+    run_in_dir "$dir" "$TK" tree --status nonsense
+    assert_status 1
+    assert_contains 'invalid status'
+
+    run_in_dir "$dir" "$TK" ls --status open --parent root
+    assert_status 0
+    assert_nonempty_lines 2
+    assert_contains 'leaf01'
+    assert_contains 'leaf02'
+    run_in_dir "$dir" "$TK" ls --parent kid
+    assert_status 0
+    assert_nonempty_lines 1
+    assert_contains 'leaf01'
+    run_in_dir "$dir" "$TK" ready --parent root
+    assert_status 0
+    assert_nonempty_lines 1
+    assert_contains 'leaf01'
+    run_in_dir "$dir" "$TK" ready
+    assert_status 0
+    assert_nonempty_lines 3
+    assert_contains 'root01'
+    assert_contains 'oth001'
+    for cmd in ls ready; do
+        run_in_dir "$dir" "$TK" "$cmd" --parent absent
+        assert_status 1
+        assert_contains "ticket 'absent' not found"
+        run_in_dir "$dir" "$TK" "$cmd" --parent leaf
+        assert_status 1
+        assert_contains "ambiguous ID 'leaf'"
+    done
+    rm -rf "$dir"
+}
+
 test_prune_all_closed_returns_success() {
     local dir id
     dir=$(new_workspace)
@@ -1483,6 +1664,10 @@ main() {
     run_test test_partial_id_resolution_and_ambiguity
     run_test test_ticket_lookup_stays_inside_store
     run_test test_delete_refuses_referenced_tickets
+    run_test test_update_rewrites_fields_and_preserves_notes
+    run_test test_update_rejects_invalid_edits_atomically
+    run_test test_project_queue_filters
+    run_test test_prune_retains_descendants_and_their_references
     run_test test_prune_keeps_reachable_closed_tickets
     run_test test_prune_all_closed_returns_success
     run_test test_prune_stops_on_late_parser_failure
