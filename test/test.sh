@@ -747,12 +747,12 @@ test_writer_lock_waits_and_recovers() {
     rmdir "$dir/.tickets/.lock"
 
     (
-        process_token "$BASHPID" > "$dir/.tickets/.lock"
+        TZ=EST5 process_token "$BASHPID" > "$dir/.tickets/.lock"
         sleep 5
     ) &
     holder=$!
     while [[ ! -s "$dir/.tickets/.lock" ]]; do sleep 0.01; done
-    run_in_dir "$dir" "$TK" close "$id"
+    run_in_dir "$dir" env TZ=UTC0 "$TK" close "$id"
     assert_status 1
     assert_contains "ticket store is busy"
     kill "$holder" 2>/dev/null || true
@@ -763,6 +763,110 @@ test_writer_lock_waits_and_recovers() {
     assert_status 0
     assert_contains "status: open"
 
+    rm -rf "$dir"
+}
+
+test_lock_publication_is_atomic() {
+    local dir
+    dir=$(new_workspace)
+    write_ticket_file "$dir" task01 open Task
+
+    # Stop exactly at the token write, after shell redirections have opened
+    # the file. A reaper must never be able to observe an empty public lock.
+    # Let another writer complete while this one is still initializing.
+    cat > "$dir/probe" <<'EOF'
+printf() {
+    if [[ -n ${STORE_LOCK_TOKEN:-} && ${2:-} == "$STORE_LOCK_TOKEN" ]]; then
+        [[ ! -e $STORE_LOCK_PATH ]] || return 1
+        BASH_ENV='' "$PROBE_TK" add-note task01 first >first.out || return 1
+    fi
+    builtin printf "$@"
+}
+EOF
+    run_in_dir "$dir" env BASH_ENV="$dir/probe" PROBE_TK="$TK" "$TK" add-note task01 second
+    assert_status 0
+    grep -qx first "$dir/.tickets/task01.md" || fail 'lost first note during lock publication'
+    grep -qx second "$dir/.tickets/task01.md" || fail 'lost second note during lock publication'
+
+    # A symlink to a directory appearing after the preflight check must not
+    # turn ln into a write inside that directory.
+    mkdir "$dir/outside"
+    cat > "$dir/probe" <<'EOF'
+ln() {
+    command ln -s ../outside .tickets/.lock || return 1
+    command ln "$@"
+}
+EOF
+    run_in_dir "$dir" env BASH_ENV="$dir/probe" "$TK" close task01
+    assert_status 1
+    [[ -L $dir/.tickets/.lock && ! -e $dir/outside/.lock ]] || fail 'lock publication followed a symlink'
+    grep -qx 'status: open' "$dir/.tickets/task01.md" || fail 'wrote without owning the lock'
+    rm -rf "$dir"
+}
+
+test_writer_lock_across_timezones() {
+    local dir
+    dir=$(new_workspace)
+    write_ticket_file "$dir" task01 open Task
+    # Force contention after the first writer prepared its replacement. A
+    # second success here would be silently overwritten by the pending mv.
+    cat > "$dir/probe" <<'EOF'
+mv() {
+    if BASH_ENV='' TZ=EST5 "$PROBE_TK" add-note task01 competing >other.out 2>&1; then
+        return 1
+    fi
+    command mv "$@"
+}
+EOF
+    run_in_dir "$dir" env BASH_ENV="$dir/probe" PROBE_TK="$TK" TZ=UTC0 "$TK" add-note task01 original
+    assert_status 0
+    grep -q 'ticket store is busy' "$dir/other.out" || fail 'different timezone bypassed a live owner'
+    run_in_dir "$dir" env TZ=EST5 "$TK" add-note task01 competing
+    assert_status 0
+    grep -qx original "$dir/.tickets/task01.md" || fail 'lost original note'
+    grep -qx competing "$dir/.tickets/task01.md" || fail 'lost competing note'
+    rm -rf "$dir"
+}
+
+test_large_store_bounded_arguments() {
+    local dir store pad id i
+    dir=$(new_workspace)
+    printf -v pad '%0210d' 0
+    store="$dir/$pad"$' space\\061\n'
+    mkdir "$store"
+    for ((i=0; i<650; i++)); do
+        printf -v id 'a%05d' "$i"
+        printf '%s\n' '---' "id: $id" 'status: closed' 'deps: []' 'created: now' 'priority: 2' '---' > "$store/$id.md"
+    done
+    # Linux derives ARG_MAX from the stack limit (128 KiB here). The full
+    # path list exceeds that limit for both the validator and deletion.
+    run_in_dir "$dir" env TICKETS_DIR="$store" bash -c '
+        if [[ $OSTYPE == linux* ]]; then ulimit -s 512 || exit 1; fi
+        "$1" add-note a00000 note && "$1" prune
+    ' _ "$TK"
+    assert_status 0
+    assert_contains 'Pruned 650 ticket(s)'
+    rmdir "$store" || fail 'large prune left files behind'
+    rm -rf "$dir"
+}
+
+test_status_padding_is_consistent() {
+    local dir
+    dir=$(new_workspace)
+    write_ticket_file "$dir" task01 'closed   ' Padded
+    run_in_dir "$dir" "$TK" 'done'
+    assert_status 0
+    run_in_dir "$dir" "$TK" closed
+    assert_status 0
+    assert_contains 'task01'
+    run_in_dir "$dir" "$TK" close task01
+    assert_status 0
+    grep -qx 'status: closed' "$dir/.tickets/task01.md" || fail 'close did not canonicalize status'
+    run_in_dir "$dir" "$TK" 'done'
+    assert_status 0
+    run_in_dir "$dir" "$TK" prune
+    assert_status 0
+    assert_contains 'Pruned task01'
     rm -rf "$dir"
 }
 
@@ -1531,15 +1635,17 @@ case $FAULT in
     late) "$REAL_AWK" "$@"; echo 'late awk failure' >&2; exit 23 ;;
     interrupted) "$REAL_AWK" "$@" | head -n 1; kill -TERM "$$" ;;
     partial) "$REAL_AWK" "$@" | head -n 1 ;;
+    manifest) head -n 2 | "$REAL_AWK" "$@" ;;
     temp) [[ ${!#} == */.tk.tmp.* ]] && exit 0; exec "$REAL_AWK" "$@" ;;
 esac
 EOF
     chmod +x "$fake_bin/awk"
 
-    for mode in late interrupted partial; do
+    for mode in late interrupted partial manifest; do
         run_in_dir "$dir" env PATH="$fake_bin:$PATH" REAL_AWK="$real_awk" FAULT="$mode" "$TK" prune
         assert_status 1
         if [[ $mode == late ]]; then assert_contains 'late awk failure'; fi
+        if [[ $mode == manifest ]]; then assert_contains 'incomplete ticket validation'; fi
         [[ -f "$dir/.tickets/cls001.md" ]] || fail "prune deleted a reachable ticket after parser failure"
         diff -r "$dir/before" "$dir/.tickets" || fail 'prune changed the store after parser failure'
         run_in_dir "$dir" env PATH="$fake_bin:$PATH" REAL_AWK="$real_awk" FAULT="$mode" "$TK" close act001
@@ -1900,6 +2006,10 @@ main() {
     run_test test_closed_filters_before_applying_limit
     run_test test_commands_reject_unexpected_arguments
     run_test test_writer_lock_waits_and_recovers
+    run_test test_lock_publication_is_atomic
+    run_test test_writer_lock_across_timezones
+    run_test test_large_store_bounded_arguments
+    run_test test_status_padding_is_consistent
     run_test test_concurrent_writers_are_serialized
     run_test test_concurrent_workflows_on_large_store
     run_test test_pinned_chains_and_global_prune
