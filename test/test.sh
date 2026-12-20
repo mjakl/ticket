@@ -804,6 +804,57 @@ EOF
     rm -rf "$dir"
 }
 
+test_legacy_lock_compatibility() {
+    local dir
+    dir=$(new_workspace)
+    write_ticket_file "$dir" task01 open Task
+    # Emulate the old writer's exact comparison while the new writer is
+    # about to publish. A mismatch would authorize reaping this live lock.
+    cat > "$dir/probe" <<'EOF'
+mv() {
+    local started
+    started=$(LC_ALL=C ps -p "$$" -o lstart=) || return 1
+    read -r started <<< "$started"
+    [[ $(<.tickets/.lock) == "$$:$started" ]] || return 1
+    command mv "$@"
+}
+EOF
+    run_in_dir "$dir" env TZ=EST5 BASH_ENV="$dir/probe" "$TK" add-note task01 compatible
+    assert_status 0
+    grep -qx compatible "$dir/.tickets/task01.md" || fail 'missing note with legacy lock format'
+    rm -rf "$dir"
+}
+
+test_lock_publication_failure() {
+    local dir
+    dir=$(new_workspace)
+    write_ticket_file "$dir" task01 open Task
+    cp -R "$dir/.tickets" "$dir/before"
+    cat > "$dir/probe" <<'EOF'
+ln() {
+    echo attempt >> attempts
+    return 1
+}
+EOF
+    run_in_dir "$dir" env BASH_ENV="$dir/probe" "$TK" close task01
+    assert_status 1
+    assert_contains 'hard link'
+    assert_not_contains 'busy'
+    [[ $(wc -l < "$dir/attempts") -le 3 ]] || fail 'repeated failed lock publication'
+    diff -r "$dir/before" "$dir/.tickets" || fail 'failed link changed store or leaked lock files'
+
+    # A competitor can release before the failed link is inspected.
+    cat > "$dir/probe" <<'EOF'
+ln() {
+    if [[ ! -e raced ]]; then : > raced; return 1; fi
+    command ln "$@"
+}
+EOF
+    run_in_dir "$dir" env BASH_ENV="$dir/probe" "$TK" close task01
+    assert_status 0
+    rm -rf "$dir"
+}
+
 test_writer_lock_across_timezones() {
     local dir
     dir=$(new_workspace)
@@ -2007,6 +2058,8 @@ main() {
     run_test test_commands_reject_unexpected_arguments
     run_test test_writer_lock_waits_and_recovers
     run_test test_lock_publication_is_atomic
+    run_test test_legacy_lock_compatibility
+    run_test test_lock_publication_failure
     run_test test_writer_lock_across_timezones
     run_test test_large_store_bounded_arguments
     run_test test_status_padding_is_consistent

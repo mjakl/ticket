@@ -10,6 +10,8 @@ Installation is just putting `tk` somewhere on your `PATH`.
 
 `tk` requires Bash 4 or newer. Linux and Windows with WSL normally provide a suitable Bash. macOS ships an older Bash, so install a current Bash (for example with Homebrew) and ensure it appears first on `PATH`.
 
+Writes require a filesystem that supports hard links within the ticket store. If you run older versions of `tk` alongside this one, use the same timezone for every writer. Older versions compare local process start times exactly and may mistake a live lock in another timezone for a stale one.
+
 Add something like this to your AGENTS.md:
 
 ```

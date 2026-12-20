@@ -143,25 +143,21 @@ cleanup_store_state() {
 process_identity() {
     local pid="$1"
     local started
-    started=$(LC_ALL=C TZ=UTC0 ps -p "$pid" -o lstart= 2>/dev/null) || return 1
+    # Old writers require this exact local-time PID:start spelling.
+    started=$(LC_ALL=C ps -p "$pid" -o lstart= 2>/dev/null) || return 1
     read -r started <<< "$started"
     [[ -n "$started" ]] || return 1
-    printf '%s:UTC:%s\n' "$pid" "$started"
+    printf '%s:%s\n' "$pid" "$started"
 }
 
 lock_owner_is_alive() {
     local token="$1"
     local pid="${token%%:*}"
     [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
-    local identity
-    if identity=$(process_identity "$pid"); then
-        # Legacy tokens have no timezone. A different rendering of the
-        # start time cannot prove PID reuse, so defer to any live PID.
-        [[ $token != "$pid:UTC:"* || $identity == "$token" ]]
-    else
-        # A failed ps alone is not evidence that a live owner is gone.
-        kill -0 "$pid" 2>/dev/null
-    fi
+    # Different timezones can render the same start time differently.
+    # Prefer waiting on a reused PID to ever reaping a live writer. ps
+    # can also see processes we lack permission to signal.
+    kill -0 "$pid" 2>/dev/null || process_identity "$pid" >/dev/null
 }
 
 reap_stale_store_lock() {
@@ -203,21 +199,34 @@ acquire_store_lock() {
         return 1
     fi
 
-    local attempt delay retries=40 empty_reads=0 previous_owner=""
+    local attempt delay retries=40 empty_reads=0 previous_owner="" link_failures=0
     for ((attempt = 0; attempt <= retries + 1; attempt++)); do
         if [[ -L $STORE_LOCK_PATH || -d $STORE_LOCK_PATH || -p $STORE_LOCK_PATH ||
               -S $STORE_LOCK_PATH || -b $STORE_LOCK_PATH || -c $STORE_LOCK_PATH ]]; then
             echo "Error: invalid ticket-store lock" >&2
             return 1
         fi
-        if [[ ! -e $STORE_LOCK_PATH ]] && ln "$STORE_LOCK_STAGE/.lock" "$TICKETS_DIR/" 2>/dev/null; then
-            if ! owns_store_lock; then
-                echo "Error: lost ticket-store lock during initialization" >&2
-                return 1
+        if [[ ! -e $STORE_LOCK_PATH ]]; then
+            if ln "$STORE_LOCK_STAGE/.lock" "$TICKETS_DIR/" 2>/dev/null; then
+                if ! owns_store_lock; then
+                    echo "Error: lost ticket-store lock during initialization" >&2
+                    return 1
+                fi
+                STORE_LOCK_HELD=1
+                return 0
             fi
-            STORE_LOCK_HELD=1
-            return 0
+            # A winning writer may already have released. Retry that
+            # race once, but do not report a broken link operation as busy.
+            if [[ ! -e $STORE_LOCK_PATH && ! -L $STORE_LOCK_PATH ]]; then
+                (( link_failures += 1 ))
+                if (( link_failures >= 2 )); then
+                    echo "Error: cannot publish ticket-store lock; check permissions and hard link support" >&2
+                    return 1
+                fi
+                continue
+            fi
         fi
+        link_failures=0
 
         # Check liveness only for a repeated owner, avoiding a ps storm
         # when several contenders see the same short-lived lock.
@@ -2115,6 +2124,9 @@ Examples:
   $cmd create "Draft changelog" --parent abc123
   $cmd create "Publish GitHub release" --parent abc123
   $cmd dep publish-id changelog-id   # publish is blocked by changelog
+
+Writes require filesystem hard links in the ticket store. When mixing with
+older writers, use the same timezone; they compare local start times exactly.
 
 Chain with && to stop on failure. Each command locks separately; there is no rollback.
   id=\$($cmd create "Write tests") && $cmd start "\$id"
