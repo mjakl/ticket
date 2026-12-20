@@ -1687,12 +1687,14 @@ case $FAULT in
     interrupted) "$REAL_AWK" "$@" | head -n 1; kill -TERM "$$" ;;
     partial) "$REAL_AWK" "$@" | head -n 1 ;;
     manifest) head -n 2 | "$REAL_AWK" "$@" ;;
+    cut_row) "$REAL_AWK" "$@" | sed '1s/:.*//' ;;
+    extra) "$REAL_AWK" "$@"; echo 'extra' ;;
     temp) [[ ${!#} == */.tk.tmp.* ]] && exit 0; exec "$REAL_AWK" "$@" ;;
 esac
 EOF
     chmod +x "$fake_bin/awk"
 
-    for mode in late interrupted partial manifest; do
+    for mode in late interrupted partial manifest cut_row extra; do
         run_in_dir "$dir" env PATH="$fake_bin:$PATH" REAL_AWK="$real_awk" FAULT="$mode" "$TK" prune
         assert_status 1
         if [[ $mode == late ]]; then assert_contains 'late awk failure'; fi

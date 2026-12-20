@@ -19,7 +19,8 @@ find_tickets_dir() {
             printf '%s\n' "$dir/.tickets"
             return 0
         fi
-        dir=$(dirname "$dir")
+        dir=${dir%/*}
+        dir=${dir:-/}
     done
 
     # Check root too
@@ -97,7 +98,7 @@ generate_id() {
 
 # Ensure tickets directory exists
 ensure_dir() {
-    mkdir -p "$TICKETS_DIR"
+    [[ -d $TICKETS_DIR ]] || mkdir -p "$TICKETS_DIR"
 }
 
 STORE_LOCK_HELD=0
@@ -178,7 +179,7 @@ reap_stale_store_lock() {
 }
 
 acquire_store_lock() {
-    ensure_dir
+    ensure_dir || return 1
     STORE_LOCK_PATH="$TICKETS_DIR/.lock"
     STORE_LOCK_TOKEN=$(process_identity "$$") || {
         echo "Error: could not determine lock owner" >&2
@@ -253,8 +254,8 @@ acquire_store_lock() {
 
 new_store_temp() {
     STORE_LAST_TEMP=$(mktemp "$TICKETS_DIR/.tk.tmp.XXXXXX") || return 1
-    chmod 600 "$STORE_LAST_TEMP"
     STORE_TEMP_FILES+=("$STORE_LAST_TEMP")
+    chmod 600 "$STORE_LAST_TEMP"
 }
 
 prepare_rewrite_temp() {
@@ -266,19 +267,12 @@ prepare_rewrite_temp() {
     fi
 }
 
-ticket_file_mode() {
-    local file="$1"
-    if stat -c %a "$file" >/dev/null 2>&1; then
-        stat -c %a "$file"
-    else
-        stat -f %Lp "$file"
-    fi
-}
-
 preserve_ticket_mode() {
-    local source="$1"
-    local target="$2"
-    chmod "$(ticket_file_mode "$source")" "$target"
+    local source=$1 target=$2 mode
+    if ! mode=$(stat -c %a "$source" 2>/dev/null); then
+        mode=$(stat -f %Lp "$source") || return 1
+    fi
+    chmod "$mode" "$target"
 }
 
 set_new_ticket_mode() {
@@ -453,7 +447,7 @@ parse_tickets() {
         }
         degree[node] = count + 0
         parent[node] = ":" fields["parent"]
-        if (mode != "single") printf "%s:%s:%s:%s\n", id, fields["status"], fields["parent"], list
+        if (mode != "single") printf "%s:%s:%s:%s:end\n", id, fields["status"], fields["parent"], list
     }
     function missing(v, relation, w) {
         printf "Error: ticket \047%s\047 references missing %s \047%s\047\n", substr(v, 2), relation, substr(w, 2) > "/dev/stderr"
@@ -524,31 +518,32 @@ validate_ticket_file() {
     fi
 }
 
-# Only consume metadata after a successful exit AND a complete response.
+# Capture the exit status first, then read the result from a single redirect.
+# Require one complete row per input ID, in order, and a final OK before use.
 # IDs, statuses and space-separated dependency IDs cannot contain colons.
 declare -A STORE_STATUS=() STORE_PARENT=() STORE_DEPS=()
 validate_store() {
-    local LC_ALL=C mode=$1 result i id status parent deps
-    local -a rows
+    local LC_ALL=C mode=$1 result i id status parent deps marker
     load_ticket_files strict || return 1
     local count=${#TICKET_FILES[@]}
     (( count )) || return 0
     result=$(printf '%s\n' "${STORE_IDS[@]}" | parse_tickets "$mode" '') || return 1
-    mapfile -t rows <<< "$result" || return 1
-    if [[ ${#rows[@]} -ne $((count + 1)) || ${rows[count]} != OK ]]; then
-        echo 'Error: incomplete ticket validation' >&2
-        return 1
-    fi
-    for ((i = 0; i < count; i++)); do
-        IFS=: read -r id status parent deps <<< "${rows[i]}" || return 1
-        if [[ ${STORE_IDS[i]} != "$id" ]]; then
-            echo 'Error: unexpected ticket validation result' >&2
+    {
+        for ((i = 0; i < count; i++)); do
+            if ! IFS=: read -r id status parent deps marker ||
+               [[ ${STORE_IDS[i]} != "$id" || $marker != end ]]; then
+                echo 'Error: incomplete ticket validation' >&2
+                return 1
+            fi
+            STORE_STATUS[$id]=$status
+            STORE_PARENT[$id]=$parent
+            STORE_DEPS[$id]=$deps
+        done
+        if ! IFS= read -r marker || [[ $marker != OK ]] || IFS= read -r marker; then
+            echo 'Error: incomplete ticket validation' >&2
             return 1
         fi
-        STORE_STATUS[$id]=$status
-        STORE_PARENT[$id]=$parent
-        STORE_DEPS[$id]=$deps
-    done
+    } <<< "$result"
 }
 
 dependency_reaches() {
