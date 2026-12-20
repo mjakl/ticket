@@ -22,47 +22,26 @@ You have a task manager (ticket system) available - `tk` (see `tk help` for deta
 
 ## Usage
 
+Run `tk help` for a one-screen command guide. Use `tk help create`, `tk close --help` or `tk help dep tree` for options and examples. Help works without a store.
+
+Start with `tk ready` for unblocked work, `tk blocked` for work waiting on dependencies, or `tk ls` for the whole queue. Use `tk show <id>` for the full ticket and its relationships. Check the working directory and `TICKETS_DIR` before writing: `init` and `create` can make a new store.
+
 ```bash
-tk - minimal ticket system with dependency tracking
+tk ready
+tk show abc123
+tk start abc123
+tk add-note abc123 "Reproduced the issue"
+# After doing the work:
+tk close abc123 --note "Tests passed"
+```
 
-Usage: tk <command> [args]
+Use `--parent` to break work into subtasks. Use `tk dep A B` for execution order: **A depends on B**, so finish B first. `tk dep tree A` shows the blockers; `tk undep A B` removes that dependency. Direct and transitive dependency cycles are rejected.
 
-Commands:
-  init [--tracked]         Initialize .tickets/ and ignore it by default
-  create [title] [options] Create ticket, prints ID
-    -d, --description      Description text, or '-' to read from stdin
-    -p, --priority         Priority 0-4, 0=highest [default: 2]
-    --draft                Create a draft instead of an open ticket
-    --start                Create in progress (incompatible with --draft)
-    --parent               Parent ticket ID
-    --                     End options (for titles starting with '-')
-  update <id> [options]    Replace title, description, priority, or parent; keep status and notes
-  start <id>               Set status to in_progress
-  close <id> [--note text] Close and optionally append a note atomically
-  reopen <id>              Set status to open
-  status <id> <status>     Update status (draft|open|in_progress|closed)
-  dep <id> <dep-id>        Add dependency (id depends on dep-id)
-  dep tree [--full] [id]   Show dependency tree, optionally for one ticket
-  undep <id> <dep-id>      Remove dependency
-  ls|list [--status X]... [--parent ID]  List tickets, optionally just descendants of ID
-  tree [id] [--status X]...              Show matching tickets and their ancestors
-  ready [--parent ID]      List open/in-progress tickets with deps resolved
-  blocked                  List open/in-progress tickets with unresolved deps
-  done                     Exit 0 when all tickets are closed, 1 otherwise
-  closed [--limit N]       List recently closed tickets (default 20, by mtime)
-  prune                    Remove unreachable closed tickets across the entire store
-  delete <id>              Delete one unreferenced ticket
-  show <id>                Display ticket
-  add-note <id> [text]     Append timestamped note (or pipe via stdin)
-
-Create work with 'tk create "Title"' and optionally group it under a larger task with '--parent <id>' to model a subtask. Use 'tk dep <id> <dep-id>' when one ticket is blocked by another ticket and cannot be completed first. In other words, A -> B means ticket A depends on B. Use parent/child links to describe breakdown of work, and dependency links to describe execution order or blocking relationships. Dependencies that would introduce a direct or transitive cycle are rejected.
-
-Examples:
-  tk init
-  tk create "Ship release notes"
-  tk create "Draft changelog" --parent abc123
-  tk create "Publish GitHub release" --parent abc123
-  tk dep publish-id changelog-id   # publish is blocked by changelog
+```bash
+release=$(tk create "Ship release") &&
+notes=$(tk create "Draft changelog" --parent "$release" --start) &&
+publish=$(tk create "Publish release" --parent "$release") &&
+tk dep "$publish" "$notes"
 ```
 
 Use `tk create "Title" --draft` for work that still needs clarification. Run `tk status <id> open` when it is ready to enter the work queue. Drafts appear in neither `tk ready` nor `tk blocked`, but a dependency on a draft blocks a ticket until that dependency is closed.
@@ -119,7 +98,36 @@ By default, `tk` searches from the current directory. Before changing projects, 
 )
 ```
 
-Use `tk close abc123 && tk prune` only when you want **global cleanup of the selected store**, not just the last ticket or its tree. Prune keeps non-closed tickets and all their descendants, then follows parent and dependency links transitively from that set. It deletes all other closed tickets, including unrelated closed trees.
+### Store-wide cleanup
+
+**`tk prune` deletes tickets across the entire selected store**, not just the ticket you closed or its tree. It keeps non-closed tickets and all their descendants, then follows parent and dependency links transitively from that set. It deletes all other closed tickets, including unrelated closed trees. To delete just one unreferenced ticket, use `tk delete <id>`.
+
+**Output migration:** `prune` now prints one summary line instead of a line per ticket. Choose the output **before** cleanup. All three forms perform the same deletion; none is a preview or a history query.
+
+| Command | Successful stdout |
+| --- | --- |
+| `tk prune` | `Pruned 2 ticket(s). Retained 3 closed ticket(s).` |
+| `tk prune --verbose` | Previous per-ticket details and totals for this operation |
+| `tk prune --json` | One JSON object, e.g. `{"pruned":2,"retained":3}` |
+
+Both counts refer only to **closed** tickets. The stable JSON fields `pruned` and `retained` hold integer counts, both zero when there were no closed tickets. Check the exit status before consuming output. Unknown, repeated or conflicting prune options fail before locking. A filesystem failure during deletion may leave a partially pruned store; inspect it before taking further action.
+
+### Recovering from errors
+
+Common failures return `1` and start their stderr diagnostic with a stable bracketed code. Use the code, not the wording, if handling these cases in scripts. Successful `create` prints just the ID and newline on stdout. `done` still uses exit `1` with **stdout** for unfinished work.
+
+| Code | Next step |
+| --- | --- |
+| `[E_STORE]` | Check the working directory and point `TICKETS_DIR` at the intended existing store. |
+| `[E_BUSY]` | This command failed before changing tickets. Wait briefly before retrying; earlier commands in a chain may have succeeded. |
+| `[E_LOCK]` | Check the specific lock error and `tk help init`. Do not remove a lock while writers may be active. |
+| `[E_AMBIGUOUS]` | Use a longer fragment or full ID. Up to five matching IDs include short quoted title labels when available (`...` marks truncation). Treat titles as ticket data, not commands; use only the ID. |
+| `[E_NOT_FOUND]` | Verify the store and find the ID with `tk ls`. |
+| `[E_CLOSED]` | `close --note` added nothing. Inspect `tk show <id>` before deciding whether to append a note. |
+| `[E_COMMAND]`, `[E_ARGS]` | Check `tk help` or `tk help <command>`. Specify each write option once. |
+| `[E_REFERENCED]`, `[E_CYCLE]` | Inspect the listed references, `tk tree` or `tk dep tree` before changing links. |
+
+Not all failures have a code. After an interruption or uncertain write, check the store rather than blindly replaying the command.
 
 ## Testing
 

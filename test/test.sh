@@ -34,6 +34,22 @@ run_in_dir() {
     rm -f "$output_file"
 }
 
+# For CLI contracts, check the two streams separately, including stray blank lines.
+check_cli() {
+    local dir=$1 expected=$2
+    shift 2
+    LAST_STATUS=0
+    (cd "$dir" && "$@") >"$dir/stdout" 2>"$dir/stderr" || LAST_STATUS=$?
+    LAST_OUTPUT=$(<"$dir/stderr")
+    assert_status "$expected"
+    if (( expected == 0 )); then
+        [[ ! -s $dir/stderr ]] || fail 'unexpected stderr on success'
+        LAST_OUTPUT=$(<"$dir/stdout")
+    else
+        [[ ! -s $dir/stdout ]] || fail 'unexpected stdout on error'
+    fi
+}
+
 assert_status() {
     local expected="$1"
     [[ "$LAST_STATUS" -eq "$expected" ]] || fail "expected exit status $expected, got $LAST_STATUS"
@@ -356,13 +372,32 @@ test_subcommand_help_does_not_need_ticket_store() {
     local dir
     dir=$(new_workspace)
 
-    run_in_dir "$dir" "$TK" help
-    assert_status 0
+    check_cli "$dir" 0 "$TK" help
+    [[ $(wc -l < "$dir/stdout") -le 25 && ${#LAST_OUTPUT} -le 1400 ]] || fail 'global help is not a cheat sheet'
+    assert_contains 'tk help <command>'
+    assert_contains 'ready [--parent'
+    assert_contains 'create "Title" [--start] [--parent'
+    assert_contains 'close ID [--note'
+    assert_contains 'A depends on B'
+    assert_contains 'prune [--verbose | --json]'
+    assert_contains 'STORE-WIDE'
+    local overview=$LAST_OUTPUT
+    check_cli "$dir" 0 "$TK" --help
+    assert_equals "$overview"
+    check_cli "$dir" 1 "$TK"
+    assert_contains '[E_ARGS] Missing command'
+    assert_contains 'tk help'
+    check_cli "$dir" 0 "$TK" help init
     assert_contains "export TICKETS_DIR=\"\$PWD/.tickets\""
+    assert_contains 'hard links'
+    assert_contains 'Stop all writers'
+    check_cli "$dir" 0 "$TK" help close
     assert_contains '&& tk close'
-    run_in_dir "$dir" "$TK" help prune
-    assert_status 0
+    assert_contains 'no rollback'
+    check_cli "$dir" 0 "$TK" help prune
     assert_contains 'entire selected store'
+    assert_contains '--verbose'
+    assert_contains '{"pruned":2,"retained":0}'
 
     run_in_dir "$dir" "$TK" create --help
     assert_status 0
@@ -411,13 +446,17 @@ test_subcommand_help_does_not_need_ticket_store() {
     assert_contains "Usage: tk ready"
     assert_not_contains "create [title] [options]"
 
+    check_cli "$dir" 0 "$TK" help undep
+    assert_contains 'tk undep abc123 def456'
+
     run_in_dir "$dir" "$TK" help dep-tree
     assert_status 1
     assert_contains "Unknown help topic: dep-tree"
 
-    run_in_dir "$dir" "$TK" unknown-command
-    assert_status 1
-    assert_contains "Unknown command: unknown-command"
+    check_cli "$dir" 1 "$TK" unknown-command
+    assert_nonempty_lines 1
+    assert_contains "[E_COMMAND] Unknown command: unknown-command"
+    assert_contains 'tk help'
     assert_not_contains "no .tickets directory found"
 
     run_in_dir "$dir" "$TK" unknown-command --help
@@ -469,7 +508,7 @@ test_read_commands_allow_missing_store() {
     assert_status 0
     assert_equals ""
 
-    run_in_dir "$dir" "$TK" done
+    run_in_dir "$dir" "$TK" 'done'
     assert_status 0
     assert_contains "All tickets are closed"
 
@@ -477,6 +516,62 @@ test_read_commands_allow_missing_store() {
     assert_status 1
     assert_contains "Error: no .tickets directory found"
 
+    rm -rf "$dir"
+}
+
+test_recovery_diagnostics_and_clean_streams() {
+    local dir i id
+    dir=$(new_workspace)
+    check_cli "$dir" 1 "$TK" close abc123
+    assert_contains '[E_STORE]'
+    assert_contains 'working directory'
+    assert_contains 'TICKETS_DIR'
+    assert_not_contains 'tk init'
+    assert_not_contains 'tk create'
+    check_cli "$dir" 1 env TICKETS_DIR="$dir/missing" "$TK" show abc123
+    assert_contains '[E_STORE]'
+    assert_contains 'TICKETS_DIR'
+    [[ ! -e $dir/missing && ! -e $dir/.tickets ]] || fail 'missing store was created'
+
+    for ((i=1; i<=12; i++)); do
+        printf -v id 'abc%03d' "$i"
+        write_ticket_file "$dir" "$id" closed "Candidate $i"
+        printf '\nNot part of error output\n' >> "$dir/.tickets/$id.md"
+    done
+    cp -R "$dir/.tickets" "$dir/before"
+    check_cli "$dir" 1 "$TK" delete abc
+    assert_contains '[E_AMBIGUOUS]'
+    assert_contains 'abc001 "Candidate 1", abc002 "Candidate 2"'
+    assert_contains 'abc005 "Candidate 5"'
+    assert_contains '(more matches)'
+    assert_contains 'full ID'
+    assert_not_contains 'abc006'
+    assert_not_contains 'Not part'
+    [[ $(wc -c < "$dir/stderr") -le 480 ]] || fail 'unbounded ambiguity diagnostic'
+    check_cli "$dir" 1 "$TK" show absent
+    assert_contains "[E_NOT_FOUND] Error: ticket 'absent' not found"
+    assert_contains 'tk ls'
+    check_cli "$dir" 1 "$TK" close abc001 --note retry
+    assert_contains '[E_CLOSED]'
+    assert_contains 'tk show abc001'
+    assert_contains 'tk add-note abc001'
+    check_cli "$dir" 1 "$TK" dep tree --bogus
+    assert_contains '[E_ARGS] Unknown option: --bogus'
+    assert_contains 'tk help dep tree'
+    assert_nonempty_lines 3
+    check_cli "$dir" 1 "$TK" update abc001 -p 7
+    assert_contains '[E_ARGS]'
+    assert_contains 'tk help update'
+    check_cli "$dir" 1 "$TK" close
+    assert_contains '[E_ARGS]'
+    assert_contains 'Usage: tk close'
+    diff -r "$dir/before" "$dir/.tickets" || fail 'rejected command changed a ticket'
+
+    check_cli "$dir" 0 "$TK" create --start 'New work'
+    [[ $LAST_OUTPUT =~ ^[a-z0-9]{6}$ && $(wc -c < "$dir/stdout") -eq 7 ]] || fail 'expected exactly ID and newline'
+    check_cli "$dir" 0 "$TK" ls
+    assert_nonempty_lines 13
+    assert_contains 'abc012'
     rm -rf "$dir"
 }
 
@@ -492,8 +587,8 @@ test_create_reads_description_from_stdin() {
     assert_status 0
     assert_contains "# Stdin description"
     assert_contains "Line one"
-    assert_contains '`literal selector`'
-    assert_contains '$VALUE stays literal'
+    assert_contains "\`literal selector\`"
+    assert_contains "\$VALUE stays literal"
 
     run_in_dir "$dir" "$TK" create "Dash description" "--description=-n"
     assert_status 0
@@ -709,6 +804,25 @@ test_commands_reject_unexpected_arguments() {
     rm -rf "$dir"
 }
 
+test_unreadable_lock_is_not_contention() {
+    local dir lock
+    dir=$(new_workspace)
+    write_ticket_file "$dir" task01 open Task
+    lock="$dir/.tickets/.lock"
+    printf '%s\n' '99999999:stale process' > "$lock"
+    cp -R "$dir/.tickets" "$dir/before"
+    chmod 000 "$lock"
+    check_cli "$dir" 1 "$TK" close task01
+    assert_contains '[E_LOCK]'
+    assert_contains 'cannot read'
+    assert_contains 'permissions'
+    assert_not_contains '[E_BUSY]'
+    [[ -f $lock && ! -r $lock ]] || fail 'unreadable lock displaced or made readable'
+    chmod 600 "$lock"
+    diff -r "$dir/before" "$dir/.tickets" || fail 'unreadable lock did not fail closed'
+    rm -rf "$dir"
+}
+
 test_writer_lock_waits_and_recovers() {
     local dir id holder
     dir=$(new_workspace)
@@ -741,7 +855,8 @@ test_writer_lock_waits_and_recovers() {
     {
         run_in_dir "$dir" "$TK" close "$id"
         assert_status 1
-        assert_contains 'empty ticket-store lock'
+        assert_contains '[E_LOCK] Error: empty ticket-store lock'
+        assert_not_contains '[E_BUSY]'
         assert_contains 'stopping all writers'
         [[ -f $dir/.tickets/.lock && ! -s $dir/.tickets/.lock ]] || fail 'empty legacy lock displaced'
         printf '%s\n' "$token" >&9
@@ -752,9 +867,13 @@ test_writer_lock_waits_and_recovers() {
 
     printf '%s\n' '99999999:stale process' > "$dir/.tickets/.lock"
     mkdir "$dir/.tickets/.lock.reaper"
-    run_in_dir "$dir" "$TK" status "$id" open
-    assert_status 1
-    assert_contains "ticket store is busy"
+    cp -R "$dir/.tickets" "$dir/before"
+    check_cli "$dir" 1 "$TK" close "$id"
+    assert_contains '[E_LOCK]'
+    assert_contains '.lock.reaper'
+    assert_contains 'stop all writers'
+    assert_not_contains '[E_BUSY]'
+    diff -r "$dir/before" "$dir/.tickets" || fail 'blocked recovery changed the store or locks'
     rmdir "$dir/.tickets/.lock.reaper"
     run_in_dir "$dir" "$TK" status "$id" open
     assert_status 0
@@ -772,9 +891,10 @@ test_writer_lock_waits_and_recovers() {
     ) &
     holder=$!
     while [[ ! -s "$dir/.tickets/.lock" ]]; do sleep 0.01; done
-    run_in_dir "$dir" env TZ=UTC0 "$TK" close "$id"
-    assert_status 1
-    assert_contains "ticket store is busy"
+    check_cli "$dir" 1 env TZ=UTC0 "$TK" close "$id"
+    assert_contains "[E_BUSY] Error: ticket store is busy"
+    assert_contains 'no tickets changed by this command'
+    assert_contains 'retry'
     kill "$holder" 2>/dev/null || true
     wait "$holder" 2>/dev/null || true
     rm -f "$dir/.tickets/.lock"
@@ -859,6 +979,8 @@ EOF
     run_in_dir "$dir" env BASH_ENV="$dir/probe" "$TK" close task01
     assert_status 1
     assert_contains 'hard link'
+    assert_contains '[E_LOCK]'
+    assert_not_contains '[E_BUSY]'
     assert_not_contains 'busy'
     [[ $(wc -l < "$dir/attempts") -le 3 ]] || fail 'repeated failed lock publication'
     diff -r "$dir/before" "$dir/.tickets" || fail 'failed link changed store or leaked lock files'
@@ -916,7 +1038,8 @@ test_large_store_bounded_arguments() {
         "$1" add-note a00000 note && "$1" prune
     ' _ "$TK"
     assert_status 0
-    assert_contains 'Pruned 650 ticket(s)'
+    assert_contains 'Pruned 650 ticket(s). Retained 0 closed ticket(s).'
+    assert_nonempty_lines 2  # add-note and one summary, even across removal batches
     rmdir "$store" || fail 'large prune left files behind'
     rm -rf "$dir"
 }
@@ -935,7 +1058,7 @@ test_status_padding_is_consistent() {
     grep -qx 'status: closed' "$dir/.tickets/task01.md" || fail 'close did not canonicalize status'
     run_in_dir "$dir" "$TK" 'done'
     assert_status 0
-    run_in_dir "$dir" "$TK" prune
+    run_in_dir "$dir" "$TK" prune --verbose
     assert_status 0
     assert_contains 'Pruned task01'
     rm -rf "$dir"
@@ -1039,7 +1162,7 @@ test_pinned_chains_and_global_prune() {
     run_in_dir "$project" bash -c '
         export TICKETS_DIR="$PWD/.tickets"
         cd "$2" && id=$("$1" create Next) && "$1" start "$id" &&
-            "$1" add-note abc123 Done && "$1" close abc123 && "$1" prune
+            "$1" add-note abc123 Done && "$1" close abc123 && "$1" prune --verbose
     ' _ "$TK" "$dir/other"
     assert_status 0
     assert_contains 'Pruned abc123'
@@ -1064,7 +1187,7 @@ test_literal_graph_ids() {
     run_in_dir "$dir" "$TK" delete 1e0000
     assert_status 1
     assert_contains 'dependency of 01e000'
-    run_in_dir "$dir" "$TK" prune
+    run_in_dir "$dir" "$TK" prune --verbose
     assert_status 0
     assert_contains 'Retained 3 closed ticket(s)'
     assert_contains 'Pruned 000008'
@@ -1264,7 +1387,7 @@ test_draft_remains_unfinished_after_prune() {
     assert_status 0
     assert_nonempty_lines 1
     assert_contains '[closed] - Research'
-    run_in_dir "$dir" "$TK" done
+    run_in_dir "$dir" "$TK" 'done'
     assert_status 1
     assert_contains '[draft] - Proposal'
     assert_not_contains 'Research'
@@ -1407,12 +1530,21 @@ test_close_note_failures_are_atomic() {
     assert_status 1
     run_in_dir "$dir" "$TK" close task01 --unknown
     assert_status 1
-    run_in_dir "$dir" "$TK" close task01 --note text --note=again
-    assert_status 1
-    run_in_dir "$dir" "$TK" close task01 --note=first --note second
-    assert_status 1
-    run_in_dir "$dir" "$TK" close task01 --note text extra
-    assert_status 1
+    check_cli "$dir" 1 "$TK" close task01 --note first --note=fixture-marker
+    assert_contains '[E_ARGS] Duplicate --note'
+    assert_not_contains 'fixture-marker'
+    check_cli "$dir" 1 "$TK" close task01 --note=fixture-marker --note second
+    assert_contains '[E_ARGS] Duplicate --note'
+    assert_not_contains 'fixture-marker'
+    check_cli "$dir" 1 "$TK" close task01 --note text fixture-marker
+    assert_contains 'Unexpected argument'
+    assert_not_contains 'fixture-marker'
+    check_cli "$dir" 1 "$TK" close task01 --notes=fixture-marker
+    assert_contains 'Unknown option: --notes'
+    assert_not_contains 'fixture-marker'
+    check_cli "$dir" 1 "$TK" update task01 --descripton=fixture-marker
+    assert_contains 'Unknown option: --descripton'
+    assert_not_contains 'fixture-marker'
     run_in_dir "$dir" "$TK" close task01 --note $'invalid\r\ntext'
     assert_status 1
     assert_contains 'CRLF'
@@ -1548,7 +1680,16 @@ test_undep_repairs_dangling_dependency() {
     write_ticket_file "$dir" task01 open "Task" "[abc111, abc333]"
     run_in_dir "$dir" "$TK" undep task01 abc
     assert_status 1
+    assert_contains "[E_AMBIGUOUS]"
     assert_contains "matches multiple stored dependencies"
+    assert_contains 'abc111, abc333'
+    assert_not_contains 'abc222'
+
+    write_ticket_file "$dir" abc111 open 'Stored blocker'
+    check_cli "$dir" 1 "$TK" undep task01 abc
+    assert_contains 'abc111 "Stored blocker", abc333.'
+    assert_not_contains 'abc222'
+    grep -Fxq 'deps: [abc111, abc333]' "$dir/.tickets/task01.md" || fail 'ambiguous undep changed dependencies'
 
     rm -rf "$dir"
 }
@@ -1572,7 +1713,76 @@ test_partial_id_resolution_and_ambiguity() {
     run_in_dir "$dir" "$TK" show abc
     assert_status 1
     assert_contains "Error: ambiguous ID 'abc' matches multiple tickets"
+    assert_contains 'abc111 "Alpha one", abc222 "Alpha two"'
 
+    rm -rf "$dir"
+}
+
+test_ambiguous_title_labels_are_bounded_data() {
+    local dir pad long output literal="\$(touch injected)"
+    dir=$(new_workspace)
+    printf -v pad '%042d' 0
+    printf -v long '%030000d' 0
+    write_ticket_file "$dir" abc001 open "$literal"' "quoted" \ %s'
+    write_ticket_file "$dir" abc002 open $'A\033[31mB\tC\007D\177E\302\233F\342\200\250G\342\200\256H'
+    write_ticket_file "$dir" abc003 open "${pad}界🚀tail"
+    write_ticket_file "$dir" abc004 open "🚀café界$long"
+    write_ticket_file "$dir" abc005 open "$long"
+    write_ticket_file "$dir" abc006 open 'Skipped candidate'
+    check_cli "$dir" 1 "$TK" show abc
+    assert_contains '[E_AMBIGUOUS]'
+    assert_contains 'abc001 "'"$literal"' \"quoted\" \\ %s"'
+    assert_contains 'abc002 "A?[31mB?C?D?E?F?G?H"'
+    assert_contains "abc003 \"${pad}界...\""
+    assert_contains 'abc004 "🚀café界'
+    assert_contains 'abc005 "000000000000000000000000000000000000000000000000..." (more matches)'
+    assert_not_contains 'abc006'
+    assert_not_contains 'Skipped candidate'
+    [[ ! -e $dir/injected ]] || fail 'ticket data executed as code'
+    [[ $(wc -l < "$dir/stderr") -eq 1 && $(wc -c < "$dir/stderr") -le 480 ]] || fail 'unbounded title labels'
+    output=$LAST_OUTPUT
+    check_cli "$dir" 1 env LC_ALL=C "$TK" show abc
+    assert_equals "$output"
+    rm -rf "$dir"
+}
+
+test_ambiguous_title_fallback() {
+    local dir id file
+    dir=$(new_workspace)
+    for id in bad001 bad002 bad003; do
+        write_ticket_file "$dir" "$id" open Title
+        file="$dir/.tickets/$id.md"
+        sed '$d' "$file" > "$dir/header"
+        cp "$dir/header" "$file"
+    done
+    printf 'Description\n# Private heading\n' >> "$dir/.tickets/bad001.md"
+    printf '## Notes\n# Private note\n' >> "$dir/.tickets/bad002.md"
+    printf '\n# Private description\n' >> "$dir/.tickets/bad003.md"
+    write_ticket_file "$dir" bad004 invalid 'Invalid metadata'
+    write_ticket_file "$dir" bad005 open 'Unreadable'
+    chmod 000 "$dir/.tickets/bad005.md"
+    check_cli "$dir" 1 "$TK" show bad
+    assert_contains '[E_AMBIGUOUS]'
+    assert_contains 'bad001, bad002, bad003, bad004, bad005.'
+    assert_nonempty_lines 1
+    chmod 600 "$dir/.tickets/bad005.md"
+
+    write_ticket_file "$dir" mix001 open 'Readable'
+    write_ticket_file "$dir" mix002 open $'Invalid UTF-8 \xff'
+    write_ticket_file "$dir" mix003 open $'Invalid\rline'
+    # Missing closing delimiter followed by a horizontal rule in the notes.
+    write_ticket_file "$dir" mix006 open Title
+    head -n 6 "$dir/.tickets/mix006.md" > "$dir/header"
+    printf '## Notes\n---\n# Private note\n' >> "$dir/header"
+    mv "$dir/header" "$dir/.tickets/mix006.md"
+    write_ticket_file "$dir/other" mix004 open 'External'
+    ln -s "$dir/other/.tickets/mix004.md" "$dir/.tickets/mix004.md"
+    mkfifo "$dir/.tickets/mix005.md"
+    check_cli "$dir" 1 "$TK" show mix
+    assert_contains 'mix001 "Readable", mix002, mix003, mix006.'
+    assert_not_contains 'External'
+    assert_not_contains 'mix004'
+    assert_not_contains 'mix005'
     rm -rf "$dir"
 }
 
@@ -1628,7 +1838,8 @@ test_delete_refuses_referenced_tickets() {
 
     run_in_dir "$dir" "$TK" delete "$blocker_id"
     assert_status 1
-    assert_contains "Error: cannot delete $blocker_id"
+    assert_contains "[E_REFERENCED] Error: cannot delete $blocker_id"
+    assert_contains 'tk help undep'
     assert_contains "dependency of $task_id"
 
     rm -rf "$dir"
@@ -1659,7 +1870,7 @@ test_prune_keeps_reachable_closed_tickets() {
     run_in_dir "$dir" "$TK" close "$orphan_id"
     assert_status 0
 
-    run_in_dir "$dir" "$TK" prune
+    run_in_dir "$dir" "$TK" prune --verbose
     assert_status 0
     assert_contains "Retained $blocker_id"
     assert_contains "Pruned $orphan_id"
@@ -1773,7 +1984,7 @@ test_prune_retains_descendants_and_their_references() {
         write_ticket_file "$dir" leaf01 closed Leaf '[dep001]' 2 kid001
         write_ticket_file "$dir" dep001 closed Dependency
         write_ticket_file "$dir" oth001 closed 'Child of retained dependency' '[]' 2 dep001
-        run_in_dir "$dir" "$TK" prune
+        run_in_dir "$dir" "$TK" prune --verbose
         assert_status 0
         assert_contains 'Retained 4 closed ticket(s)'
         assert_contains 'Pruned oth001'
@@ -1848,6 +2059,86 @@ test_project_queue_filters() {
         assert_status 1
         assert_contains "ambiguous ID 'leaf'"
     done
+    rm -rf "$dir"
+}
+
+test_prune_output_modes() {
+    local dir id i
+    dir=$(new_workspace)
+    mkdir "$dir/.tickets"
+    check_cli "$dir" 0 "$TK" prune
+    assert_equals 'Pruned 0 ticket(s). Retained 0 closed ticket(s).'
+    check_cli "$dir" 0 "$TK" prune --json
+    assert_equals '{"pruned":0,"retained":0}'
+    write_ticket_file "$dir" root01 open Root
+    check_cli "$dir" 0 "$TK" prune --verbose
+    assert_equals 'No closed tickets to prune'
+    check_cli "$dir" 0 "$TK" prune
+    assert_equals 'Pruned 0 ticket(s). Retained 0 closed ticket(s).'
+
+    for ((i=1; i<=100; i++)); do
+        printf -v id 'kid%03d' "$i"
+        write_ticket_file "$dir" "$id" closed Child '[]' 2 root01
+    done
+    cp -R "$dir/.tickets" "$dir/kept"
+    write_ticket_file "$dir" old001 closed Orphan
+    check_cli "$dir" 0 "$TK" prune
+    assert_equals 'Pruned 1 ticket(s). Retained 100 closed ticket(s).'
+    [[ $(wc -l < "$dir/stdout") -eq 1 ]] || fail 'expected one summary line'
+    diff -r "$dir/kept" "$dir/.tickets" || fail 'default prune retention mismatch'
+    check_cli "$dir" 0 "$TK" prune
+    assert_equals 'Pruned 0 ticket(s). Retained 100 closed ticket(s).'
+
+    write_ticket_file "$dir" old001 closed Orphan
+    check_cli "$dir" 0 "$TK" prune --json
+    assert_equals '{"pruned":1,"retained":100}'
+    [[ $(wc -l < "$dir/stdout") -eq 1 ]] || fail 'expected one JSON line'
+    diff -r "$dir/kept" "$dir/.tickets" || fail 'JSON prune retention mismatch'
+    write_ticket_file "$dir" old001 closed Orphan
+    check_cli "$dir" 0 "$TK" prune --verbose
+    assert_nonempty_lines 103
+    assert_contains 'Retained kid100 (still reachable from non-closed tickets)'
+    assert_contains 'Pruned old001'
+    assert_contains 'Pruned 1 ticket(s)'
+    assert_contains 'Retained 100 closed ticket(s) still reachable from non-closed tickets'
+    diff -r "$dir/kept" "$dir/.tickets" || fail 'verbose prune retention mismatch'
+    check_cli "$dir" 0 "$TK" close root01
+    check_cli "$dir" 0 "$TK" prune --json
+    assert_equals '{"pruned":101,"retained":0}'
+    rmdir "$dir/.tickets" || fail 'all-closed JSON prune left files behind'
+    rm -rf "$dir"
+}
+
+test_reject_write_flags_before_mutation() {
+    local dir args
+    local -a words
+    dir=$(new_workspace)
+    write_ticket_file "$dir" old001 closed Orphan
+    write_ticket_file "$dir" root01 open Root
+    # Invalid syntax must not even acquire the lock (which could reap a dead owner).
+    echo '99999999:stale process' > "$dir/.tickets/.lock"
+    cp -R "$dir/.tickets" "$dir/before"
+    for args in 'prune --verbose --json' 'prune --json --verbose' 'prune --json --json' \
+                'prune --verbose --verbose' 'prune --json extra' 'prune --verbose --bad' \
+                'prune --json=true' 'prune old001' 'init --tracked --tracked' \
+                'create --start --start' 'create -p 1 --priority 2' 'create -d foo --description=bar' \
+                'create --parent root01 --parent old001' 'update root01 --parent old001 --clear-parent' \
+                'update root01 --clear-parent --parent old001' 'update root01 -t a --title=b'; do
+        read -r -a words <<< "$args"
+        check_cli "$dir" 1 "$TK" "${words[@]}"
+        assert_contains '[E_ARGS]'
+        assert_contains "Usage: tk ${words[0]}"
+        assert_contains "tk help ${words[0]}"
+    done
+    check_cli "$dir" 0 "$TK" prune --verbose --help
+    assert_contains 'entire selected store'
+    diff -r "$dir/before" "$dir/.tickets" || fail 'invalid options or help changed the store'
+    rm "$dir/.tickets/.lock"
+    write_ticket_file "$dir" bad001 open Invalid '[absent]'
+    check_cli "$dir" 1 "$TK" prune --json
+    assert_contains 'missing dependency'
+    assert_not_contains '[E_BUSY]'
+    [[ -f $dir/.tickets/old001.md ]] || fail 'JSON prune mutated an invalid store'
     rm -rf "$dir"
 }
 
@@ -2162,9 +2453,9 @@ test_dependency_cycles_are_rejected_and_repairable() {
 
     run_in_dir "$dir" "$TK" dep "$a" "$b"
     assert_status 0
-    run_in_dir "$dir" "$TK" dep "$b" "$a"
-    assert_status 1
-    assert_contains "dependency would create a cycle"
+    check_cli "$dir" 1 "$TK" dep "$b" "$a"
+    assert_contains "[E_CYCLE] Error: dependency would create a cycle"
+    assert_contains "tk dep tree $a"
     run_in_dir "$dir" "$TK" show "$b"
     assert_status 0
     assert_contains "deps: []"
@@ -2200,7 +2491,7 @@ test_done_reports_completion_via_exit_status() {
     dir=$(new_workspace)
     mkdir -p "$dir/.tickets"
 
-    run_in_dir "$dir" "$TK" done
+    run_in_dir "$dir" "$TK" 'done'
     assert_status 0
     assert_contains "All tickets are closed"
 
@@ -2215,7 +2506,7 @@ test_done_reports_completion_via_exit_status() {
     run_in_dir "$dir" "$TK" start "$progress_id"
     assert_status 0
 
-    run_in_dir "$dir" "$TK" done
+    run_in_dir "$dir" "$TK" 'done'
     assert_status 1
     assert_contains "Unfinished tickets remain:"
     assert_contains "$open_id"
@@ -2229,7 +2520,7 @@ test_done_reports_completion_via_exit_status() {
     run_in_dir "$dir" "$TK" close "$progress_id"
     assert_status 0
 
-    run_in_dir "$dir" "$TK" done
+    run_in_dir "$dir" "$TK" 'done'
     assert_status 0
     assert_contains "All tickets are closed"
 
@@ -2255,10 +2546,12 @@ main() {
     run_test test_subcommand_help_does_not_need_ticket_store
     run_test test_init_creates_store_and_gitignore
     run_test test_read_commands_allow_missing_store
+    run_test test_recovery_diagnostics_and_clean_streams
     run_test test_create_reads_description_from_stdin
     run_test test_list_and_closed_option_parsing
     run_test test_closed_filters_before_applying_limit
     run_test test_commands_reject_unexpected_arguments
+    run_test test_unreadable_lock_is_not_contention
     run_test test_writer_lock_waits_and_recovers
     run_test test_lock_publication_is_atomic
     run_test test_legacy_lock_compatibility
@@ -2284,6 +2577,8 @@ main() {
     run_test test_dep_and_undep_flow
     run_test test_undep_repairs_dangling_dependency
     run_test test_partial_id_resolution_and_ambiguity
+    run_test test_ambiguous_title_labels_are_bounded_data
+    run_test test_ambiguous_title_fallback
     run_test test_ticket_lookup_stays_inside_store
     run_test test_delete_refuses_referenced_tickets
     run_test test_update_rewrites_fields_and_preserves_notes
@@ -2292,6 +2587,8 @@ main() {
     run_test test_prune_retains_descendants_and_their_references
     run_test test_prune_keeps_reachable_closed_tickets
     run_test test_prune_all_closed_returns_success
+    run_test test_prune_output_modes
+    run_test test_reject_write_flags_before_mutation
     run_test test_prune_stops_on_late_parser_failure
     run_test test_validation_reads_every_file_to_eof
     run_test test_invalid_ticket_validation_blocks_mutations
