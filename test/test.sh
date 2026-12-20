@@ -535,17 +535,19 @@ test_recovery_diagnostics_and_clean_streams() {
 
     for ((i=1; i<=12; i++)); do
         printf -v id 'abc%03d' "$i"
-        write_ticket_file "$dir" "$id" closed 'Not part of error output'
+        write_ticket_file "$dir" "$id" closed "Candidate $i"
+        printf '\nNot part of error output\n' >> "$dir/.tickets/$id.md"
     done
     cp -R "$dir/.tickets" "$dir/before"
     check_cli "$dir" 1 "$TK" delete abc
     assert_contains '[E_AMBIGUOUS]'
-    assert_contains 'abc001, abc002'
+    assert_contains 'abc001 "Candidate 1", abc002 "Candidate 2"'
+    assert_contains 'abc005 "Candidate 5"'
     assert_contains '(more matches)'
     assert_contains 'full ID'
     assert_not_contains 'abc006'
     assert_not_contains 'Not part'
-    [[ ${#LAST_OUTPUT} -lt 200 ]] || fail 'unbounded ambiguity diagnostic'
+    [[ $(wc -c < "$dir/stderr") -le 480 ]] || fail 'unbounded ambiguity diagnostic'
     check_cli "$dir" 1 "$TK" show absent
     assert_contains "[E_NOT_FOUND] Error: ticket 'absent' not found"
     assert_contains 'tk ls'
@@ -1683,6 +1685,12 @@ test_undep_repairs_dangling_dependency() {
     assert_contains 'abc111, abc333'
     assert_not_contains 'abc222'
 
+    write_ticket_file "$dir" abc111 open 'Stored blocker'
+    check_cli "$dir" 1 "$TK" undep task01 abc
+    assert_contains 'abc111 "Stored blocker", abc333.'
+    assert_not_contains 'abc222'
+    grep -Fxq 'deps: [abc111, abc333]' "$dir/.tickets/task01.md" || fail 'ambiguous undep changed dependencies'
+
     rm -rf "$dir"
 }
 
@@ -1705,7 +1713,76 @@ test_partial_id_resolution_and_ambiguity() {
     run_in_dir "$dir" "$TK" show abc
     assert_status 1
     assert_contains "Error: ambiguous ID 'abc' matches multiple tickets"
+    assert_contains 'abc111 "Alpha one", abc222 "Alpha two"'
 
+    rm -rf "$dir"
+}
+
+test_ambiguous_title_labels_are_bounded_data() {
+    local dir pad long output literal="\$(touch injected)"
+    dir=$(new_workspace)
+    printf -v pad '%042d' 0
+    printf -v long '%030000d' 0
+    write_ticket_file "$dir" abc001 open "$literal"' "quoted" \ %s'
+    write_ticket_file "$dir" abc002 open $'A\033[31mB\tC\007D\177E\302\233F\342\200\250G\342\200\256H'
+    write_ticket_file "$dir" abc003 open "${pad}界🚀tail"
+    write_ticket_file "$dir" abc004 open "🚀café界$long"
+    write_ticket_file "$dir" abc005 open "$long"
+    write_ticket_file "$dir" abc006 open 'Skipped candidate'
+    check_cli "$dir" 1 "$TK" show abc
+    assert_contains '[E_AMBIGUOUS]'
+    assert_contains 'abc001 "'"$literal"' \"quoted\" \\ %s"'
+    assert_contains 'abc002 "A?[31mB?C?D?E?F?G?H"'
+    assert_contains "abc003 \"${pad}界...\""
+    assert_contains 'abc004 "🚀café界'
+    assert_contains 'abc005 "000000000000000000000000000000000000000000000000..." (more matches)'
+    assert_not_contains 'abc006'
+    assert_not_contains 'Skipped candidate'
+    [[ ! -e $dir/injected ]] || fail 'ticket data executed as code'
+    [[ $(wc -l < "$dir/stderr") -eq 1 && $(wc -c < "$dir/stderr") -le 480 ]] || fail 'unbounded title labels'
+    output=$LAST_OUTPUT
+    check_cli "$dir" 1 env LC_ALL=C "$TK" show abc
+    assert_equals "$output"
+    rm -rf "$dir"
+}
+
+test_ambiguous_title_fallback() {
+    local dir id file
+    dir=$(new_workspace)
+    for id in bad001 bad002 bad003; do
+        write_ticket_file "$dir" "$id" open Title
+        file="$dir/.tickets/$id.md"
+        sed '$d' "$file" > "$dir/header"
+        cp "$dir/header" "$file"
+    done
+    printf 'Description\n# Private heading\n' >> "$dir/.tickets/bad001.md"
+    printf '## Notes\n# Private note\n' >> "$dir/.tickets/bad002.md"
+    printf '\n# Private description\n' >> "$dir/.tickets/bad003.md"
+    write_ticket_file "$dir" bad004 invalid 'Invalid metadata'
+    write_ticket_file "$dir" bad005 open 'Unreadable'
+    chmod 000 "$dir/.tickets/bad005.md"
+    check_cli "$dir" 1 "$TK" show bad
+    assert_contains '[E_AMBIGUOUS]'
+    assert_contains 'bad001, bad002, bad003, bad004, bad005.'
+    assert_nonempty_lines 1
+    chmod 600 "$dir/.tickets/bad005.md"
+
+    write_ticket_file "$dir" mix001 open 'Readable'
+    write_ticket_file "$dir" mix002 open $'Invalid UTF-8 \xff'
+    write_ticket_file "$dir" mix003 open $'Invalid\rline'
+    # Missing closing delimiter followed by a horizontal rule in the notes.
+    write_ticket_file "$dir" mix006 open Title
+    head -n 6 "$dir/.tickets/mix006.md" > "$dir/header"
+    printf '## Notes\n---\n# Private note\n' >> "$dir/header"
+    mv "$dir/header" "$dir/.tickets/mix006.md"
+    write_ticket_file "$dir/other" mix004 open 'External'
+    ln -s "$dir/other/.tickets/mix004.md" "$dir/.tickets/mix004.md"
+    mkfifo "$dir/.tickets/mix005.md"
+    check_cli "$dir" 1 "$TK" show mix
+    assert_contains 'mix001 "Readable", mix002, mix003, mix006.'
+    assert_not_contains 'External'
+    assert_not_contains 'mix004'
+    assert_not_contains 'mix005'
     rm -rf "$dir"
 }
 
@@ -2500,6 +2577,8 @@ main() {
     run_test test_dep_and_undep_flow
     run_test test_undep_repairs_dangling_dependency
     run_test test_partial_id_resolution_and_ambiguity
+    run_test test_ambiguous_title_labels_are_bounded_data
+    run_test test_ambiguous_title_fallback
     run_test test_ticket_lookup_stays_inside_store
     run_test test_delete_refuses_referenced_tickets
     run_test test_update_rewrites_fields_and_preserves_notes
