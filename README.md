@@ -10,6 +10,10 @@ Installation is just putting `tk` somewhere on your `PATH`.
 
 `tk` requires Bash 4 or newer. Linux and Windows with WSL normally provide a suitable Bash. macOS ships an older Bash, so install a current Bash (for example with Homebrew) and ensure it appears first on `PATH`.
 
+Writes require a filesystem that supports hard links within the ticket store. **Stop all old writers before upgrading**, then switch all agents to the new version before resuming writes. Sharing a timezone is not enough to make mixed-version writes safe.
+
+Older writers could pause after creating an empty `.lock` but before identifying themselves. `tk` now waits briefly and refuses to remove an empty lock automatically. If it persists, stop all writers and verify that the lock is still empty before removing it manually. Locks with a known dead owner are still recovered automatically.
+
 Add something like this to your AGENTS.md:
 
 ```
@@ -29,11 +33,12 @@ Commands:
     -d, --description      Description text, or '-' to read from stdin
     -p, --priority         Priority 0-4, 0=highest [default: 2]
     --draft                Create a draft instead of an open ticket
+    --start                Create in progress (incompatible with --draft)
     --parent               Parent ticket ID
     --                     End options (for titles starting with '-')
   update <id> [options]    Replace title, description, priority, or parent; keep status and notes
   start <id>               Set status to in_progress
-  close <id>               Set status to closed
+  close <id> [--note text] Close and optionally append a note atomically
   reopen <id>              Set status to open
   status <id> <status>     Update status (draft|open|in_progress|closed)
   dep <id> <dep-id>        Add dependency (id depends on dep-id)
@@ -45,7 +50,7 @@ Commands:
   blocked                  List open/in-progress tickets with unresolved deps
   done                     Exit 0 when all tickets are closed, 1 otherwise
   closed [--limit N]       List recently closed tickets (default 20, by mtime)
-  prune                    Keep non-closed tickets, their descendants, and references; delete the rest
+  prune                    Remove unreachable closed tickets across the entire store
   delete <id>              Delete one unreferenced ticket
   show <id>                Display ticket
   add-note <id> [text]     Append timestamped note (or pipe via stdin)
@@ -80,6 +85,42 @@ Backticks, quotes, and $VARIABLES stay literal with the quoted EOF marker.
 EOF
 ```
 
+### Starting and closing in one write
+
+Use `tk create --start` to create a ticket directly in `in_progress`. It prints only the ID and cannot be combined with `--draft`. Use `tk close <id> --note <text>` to append a timestamped note and close the ticket in a single atomic replacement. Neither operation exposes an intermediate state.
+
+```bash
+id=$(tk create "Write tests" --start)
+# After doing the work:
+tk close "$id" --note "Tests passed"
+```
+
+For multiline text use `tk close abc123 --note - < results.txt`. Input is read before locking and must be LF text without NUL bytes. Use `tk close abc123 --note="- verified"` for a literal leading dash. Provide one nonblank note.
+
+Plain `tk close <id>` still succeeds if already closed. **`close --note` fails on an already closed ticket** without adding a note, even on an identical retry. Check `tk show <id>` if the outcome was uncertain. Use `tk add-note <id>` to append to a closed ticket, or `tk reopen <id>` to resume work and later close with another note.
+
+### Chaining commands and switching projects
+
+Use `&&` so a failed step stops the chain. Each command takes its own lock: other writers can run between steps, and a later failure does not roll back earlier changes.
+
+```bash
+id=$(tk create "Write tests") && tk start "$id"
+tk add-note abc123 "Tests passed" && tk close abc123
+tk close abc123 && tk close def456
+```
+
+By default, `tk` searches from the current directory. Before changing projects, pin an **absolute** `TICKETS_DIR` from the intended project root. The subshell keeps the override local to this workflow:
+
+```bash
+(
+  export TICKETS_DIR="$PWD/.tickets" &&
+  cd /path/to/other-project &&
+  tk add-note abc123 "Integration verified" && tk close abc123
+)
+```
+
+Use `tk close abc123 && tk prune` only when you want **global cleanup of the selected store**, not just the last ticket or its tree. Prune keeps non-closed tickets and all their descendants, then follows parent and dependency links transitively from that set. It deletes all other closed tickets, including unrelated closed trees.
+
 ## Testing
 
 Run the regression suite from the repository root:
@@ -89,6 +130,8 @@ Run the regression suite from the repository root:
 ```
 
 The tests use temporary workspaces and exercise the CLI end-to-end, including ticket creation, status updates, dependencies, pruning, partial ID resolution, and the known regression cases.
+
+For a longer concurrency check, run `./test/stress.sh`. It uses a disposable store seeded with 112 tickets. Six agents in two timezones create, annotate and close tickets, then the test checks their results against the files on disk.
 
 ## Notes
 
@@ -101,7 +144,6 @@ The tests use temporary workspaces and exercise the CLI end-to-end, including ti
 - Supports literal partial ID matching using 1-6 lowercase letters or digits (e.g. `tk show 1a2` matches `1a2b3c`)
 - `dep tree` marks repeated dependencies as `(shared)` unless you use `--full`
 - `done` is useful in automation: it exits `0` when every ticket is `closed`, and `1` while any ticket remains `draft`, `open`, or `in_progress`
-- `prune` keeps non-closed tickets and all their descendants, then follows dependency and parent links transitively from that set. Unreferenced, fully closed trees are removed in one pass
 - `delete` refuses to remove tickets that are still referenced via `deps` or `parent`
 - `undep` is idempotent when the dependency is already absent and can remove a stored dependency after its target file is gone
 - Mutating commands use a store-wide writer lock, wait briefly for another writer, recover locks from dead owners, and fail clearly if the store remains busy; after an interrupted stale-lock recovery, remove `.tickets/.lock.reaper` only after confirming no writer is active

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+unset TICKETS_DIR  # Never inherit a caller's pinned store.
 
 ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 TK="$ROOT_DIR/tk"
@@ -355,10 +356,25 @@ test_subcommand_help_does_not_need_ticket_store() {
     local dir
     dir=$(new_workspace)
 
+    run_in_dir "$dir" "$TK" help
+    assert_status 0
+    assert_contains "export TICKETS_DIR=\"\$PWD/.tickets\""
+    assert_contains '&& tk close'
+    run_in_dir "$dir" "$TK" help prune
+    assert_status 0
+    assert_contains 'entire selected store'
+
     run_in_dir "$dir" "$TK" create --help
     assert_status 0
     assert_contains "Usage: tk create [title] [options]"
     assert_contains "--priority <0-4>"
+    assert_contains '--start'
+    assert_not_contains "closed [--limit N]"
+
+    run_in_dir "$dir" "$TK" help close
+    assert_status 0
+    assert_contains '--note -'
+    assert_contains 'already closed'
     assert_not_contains "closed [--limit N]"
 
     run_in_dir "$dir" "$TK" help create
@@ -717,10 +733,22 @@ test_writer_lock_waits_and_recovers() {
     assert_status 0
     [[ ! -e "$dir/.tickets/.lock" ]] || fail "expected stale lock recovery"
 
-    : > "$dir/.tickets/.lock"
-    run_in_dir "$dir" "$TK" status "$id" open
-    assert_status 0
-    [[ ! -e "$dir/.tickets/.lock" ]] || fail "expected incomplete lock recovery"
+    # Hold the legacy writer's descriptor open across the entire retry
+    # window, then resume writing through it. The path must still refer
+    # to the same file, and the contender must not have changed the ticket.
+    local token
+    token=$(process_token "$$")
+    {
+        run_in_dir "$dir" "$TK" close "$id"
+        assert_status 1
+        assert_contains 'empty ticket-store lock'
+        assert_contains 'stopping all writers'
+        [[ -f $dir/.tickets/.lock && ! -s $dir/.tickets/.lock ]] || fail 'empty legacy lock displaced'
+        printf '%s\n' "$token" >&9
+    } 9> "$dir/.tickets/.lock"
+    [[ $(<"$dir/.tickets/.lock") == "$token" ]] || fail 'legacy writer lost its lock'
+    grep -qx 'status: open' "$dir/.tickets/$id.md" || fail 'contender wrote under an empty lock'
+    rm -f "$dir/.tickets/.lock"
 
     printf '%s\n' '99999999:stale process' > "$dir/.tickets/.lock"
     mkdir "$dir/.tickets/.lock.reaper"
@@ -739,12 +767,12 @@ test_writer_lock_waits_and_recovers() {
     rmdir "$dir/.tickets/.lock"
 
     (
-        process_token "$BASHPID" > "$dir/.tickets/.lock"
+        TZ=EST5 process_token "$BASHPID" > "$dir/.tickets/.lock"
         sleep 5
     ) &
     holder=$!
     while [[ ! -s "$dir/.tickets/.lock" ]]; do sleep 0.01; done
-    run_in_dir "$dir" "$TK" close "$id"
+    run_in_dir "$dir" env TZ=UTC0 "$TK" close "$id"
     assert_status 1
     assert_contains "ticket store is busy"
     kill "$holder" 2>/dev/null || true
@@ -755,6 +783,161 @@ test_writer_lock_waits_and_recovers() {
     assert_status 0
     assert_contains "status: open"
 
+    rm -rf "$dir"
+}
+
+test_lock_publication_is_atomic() {
+    local dir
+    dir=$(new_workspace)
+    write_ticket_file "$dir" task01 open Task
+
+    # Stop exactly at the token write, after shell redirections have opened
+    # the file. A reaper must never be able to observe an empty public lock.
+    # Let another writer complete while this one is still initializing.
+    cat > "$dir/probe" <<'EOF'
+printf() {
+    if [[ -n ${STORE_LOCK_TOKEN:-} && ${2:-} == "$STORE_LOCK_TOKEN" ]]; then
+        [[ ! -e $STORE_LOCK_PATH ]] || return 1
+        BASH_ENV='' "$PROBE_TK" add-note task01 first >first.out || return 1
+    fi
+    builtin printf "$@"
+}
+EOF
+    run_in_dir "$dir" env BASH_ENV="$dir/probe" PROBE_TK="$TK" "$TK" add-note task01 second
+    assert_status 0
+    grep -qx first "$dir/.tickets/task01.md" || fail 'lost first note during lock publication'
+    grep -qx second "$dir/.tickets/task01.md" || fail 'lost second note during lock publication'
+
+    # A symlink to a directory appearing after the preflight check must not
+    # turn ln into a write inside that directory.
+    mkdir "$dir/outside"
+    cat > "$dir/probe" <<'EOF'
+ln() {
+    command ln -s ../outside .tickets/.lock || return 1
+    command ln "$@"
+}
+EOF
+    run_in_dir "$dir" env BASH_ENV="$dir/probe" "$TK" close task01
+    assert_status 1
+    [[ -L $dir/.tickets/.lock && ! -e $dir/outside/.lock ]] || fail 'lock publication followed a symlink'
+    grep -qx 'status: open' "$dir/.tickets/task01.md" || fail 'wrote without owning the lock'
+    rm -rf "$dir"
+}
+
+test_legacy_lock_compatibility() {
+    local dir
+    dir=$(new_workspace)
+    write_ticket_file "$dir" task01 open Task
+    # Emulate the old writer's exact comparison while the new writer is
+    # about to publish. A mismatch would authorize reaping this live lock.
+    cat > "$dir/probe" <<'EOF'
+mv() {
+    local started
+    started=$(LC_ALL=C ps -p "$$" -o lstart=) || return 1
+    read -r started <<< "$started"
+    [[ $(<.tickets/.lock) == "$$:$started" ]] || return 1
+    command mv "$@"
+}
+EOF
+    run_in_dir "$dir" env TZ=EST5 BASH_ENV="$dir/probe" "$TK" add-note task01 compatible
+    assert_status 0
+    grep -qx compatible "$dir/.tickets/task01.md" || fail 'missing note with legacy lock format'
+    rm -rf "$dir"
+}
+
+test_lock_publication_failure() {
+    local dir
+    dir=$(new_workspace)
+    write_ticket_file "$dir" task01 open Task
+    cp -R "$dir/.tickets" "$dir/before"
+    cat > "$dir/probe" <<'EOF'
+ln() {
+    echo attempt >> attempts
+    return 1
+}
+EOF
+    run_in_dir "$dir" env BASH_ENV="$dir/probe" "$TK" close task01
+    assert_status 1
+    assert_contains 'hard link'
+    assert_not_contains 'busy'
+    [[ $(wc -l < "$dir/attempts") -le 3 ]] || fail 'repeated failed lock publication'
+    diff -r "$dir/before" "$dir/.tickets" || fail 'failed link changed store or leaked lock files'
+
+    # A competitor can release before the failed link is inspected.
+    cat > "$dir/probe" <<'EOF'
+ln() {
+    if [[ ! -e raced ]]; then : > raced; return 1; fi
+    command ln "$@"
+}
+EOF
+    run_in_dir "$dir" env BASH_ENV="$dir/probe" "$TK" close task01
+    assert_status 0
+    rm -rf "$dir"
+}
+
+test_writer_lock_across_timezones() {
+    local dir
+    dir=$(new_workspace)
+    write_ticket_file "$dir" task01 open Task
+    # Force contention after the first writer prepared its replacement. A
+    # second success here would be silently overwritten by the pending mv.
+    cat > "$dir/probe" <<'EOF'
+mv() {
+    if BASH_ENV='' TZ=EST5 "$PROBE_TK" add-note task01 competing >other.out 2>&1; then
+        return 1
+    fi
+    command mv "$@"
+}
+EOF
+    run_in_dir "$dir" env BASH_ENV="$dir/probe" PROBE_TK="$TK" TZ=UTC0 "$TK" add-note task01 original
+    assert_status 0
+    grep -q 'ticket store is busy' "$dir/other.out" || fail 'different timezone bypassed a live owner'
+    run_in_dir "$dir" env TZ=EST5 "$TK" add-note task01 competing
+    assert_status 0
+    grep -qx original "$dir/.tickets/task01.md" || fail 'lost original note'
+    grep -qx competing "$dir/.tickets/task01.md" || fail 'lost competing note'
+    rm -rf "$dir"
+}
+
+test_large_store_bounded_arguments() {
+    local dir store pad id i
+    dir=$(new_workspace)
+    printf -v pad '%0210d' 0
+    store="$dir/$pad"$' space\\061\n'
+    mkdir "$store"
+    for ((i=0; i<650; i++)); do
+        printf -v id 'a%05d' "$i"
+        printf '%s\n' '---' "id: $id" 'status: closed' 'deps: []' 'created: now' 'priority: 2' '---' > "$store/$id.md"
+    done
+    # Linux derives ARG_MAX from the stack limit (128 KiB here). The full
+    # path list exceeds that limit for both the validator and deletion.
+    run_in_dir "$dir" env TICKETS_DIR="$store" bash -c '
+        if [[ $OSTYPE == linux* ]]; then ulimit -s 512 || exit 1; fi
+        "$1" add-note a00000 note && "$1" prune
+    ' _ "$TK"
+    assert_status 0
+    assert_contains 'Pruned 650 ticket(s)'
+    rmdir "$store" || fail 'large prune left files behind'
+    rm -rf "$dir"
+}
+
+test_status_padding_is_consistent() {
+    local dir
+    dir=$(new_workspace)
+    write_ticket_file "$dir" task01 'closed   ' Padded
+    run_in_dir "$dir" "$TK" 'done'
+    assert_status 0
+    run_in_dir "$dir" "$TK" closed
+    assert_status 0
+    assert_contains 'task01'
+    run_in_dir "$dir" "$TK" close task01
+    assert_status 0
+    grep -qx 'status: closed' "$dir/.tickets/task01.md" || fail 'close did not canonicalize status'
+    run_in_dir "$dir" "$TK" 'done'
+    assert_status 0
+    run_in_dir "$dir" "$TK" prune
+    assert_status 0
+    assert_contains 'Pruned task01'
     rm -rf "$dir"
 }
 
@@ -794,6 +977,118 @@ test_concurrent_writers_are_serialized() {
     assert_contains "Concurrent note one"
     assert_contains "Concurrent note two"
 
+    rm -rf "$dir"
+}
+
+test_concurrent_workflows_on_large_store() {
+    local dir i id prev deps pid
+    local -a pids=()
+    dir=$(new_workspace)
+    for ((i=0; i<112; i++)); do
+        printf -v id 't%05d' "$i"
+        deps='[]'
+        if (( i > 0 )); then deps="[$prev]"; fi
+        write_ticket_file "$dir" "$id" open "Task $i" "$deps"
+        prev=$id
+    done
+
+    # Each agent appends to the same ticket, then closes its own task.
+    for i in {1..6}; do
+        (
+            cd "$dir"
+            "$TK" add-note t00000 "Agent $i" && "$TK" close "t0000$i"
+        ) >"$dir/agent-$i" 2>&1 &
+        pids+=("$!")
+    done
+    for pid in "${pids[@]}"; do wait "$pid" || fail "concurrent workflow failed"; done
+    for i in {1..6}; do
+        [[ $(grep -Fxc "Agent $i" "$dir/.tickets/t00000.md") == 1 ]] || fail "lost or duplicated note $i"
+        grep -qx 'status: closed' "$dir/.tickets/t0000$i.md" || fail "lost close $i"
+    done
+    run_in_dir "$dir" "$TK" dep t00000 t00111
+    assert_status 1
+    assert_contains 'dependency would create a cycle'
+    run_in_dir "$dir" "$TK" prune
+    assert_status 0
+    assert_contains 'Retained 6 closed ticket(s)'
+    write_ticket_file "$dir" t00000 open 'Introduce a long cycle' '[t00111]'
+    run_in_dir "$dir" "$TK" prune
+    assert_status 1
+    assert_contains 'dependency cycle involving'
+    [[ ! -e $dir/.tickets/.lock ]] || fail 'concurrent writers left the store locked'
+    rm -rf "$dir"
+}
+
+test_pinned_chains_and_global_prune() {
+    local dir project
+    dir=$(new_workspace)
+    project="$dir/project with spaces\\061"
+    write_ticket_file "$project" abc123 open Task
+    write_ticket_file "$project" old001 closed Unrelated
+    write_ticket_file "$dir/other" abc123 open Other
+    write_ticket_file "$dir/other" old001 closed Other
+    cp -R "$dir/other/.tickets" "$dir/before"
+
+    run_in_dir "$project" bash -c '
+        export TICKETS_DIR="$PWD/.tickets"
+        cd "$2" && "$1" add-note abc "" && "$1" close abc
+    ' _ "$TK" "$dir/other"
+    assert_status 1
+    assert_contains 'no note provided'
+    grep -qx 'status: open' "$project/.tickets/abc123.md" || fail 'failed note should stop the chain'
+    run_in_dir "$project" bash -c '
+        export TICKETS_DIR="$PWD/.tickets"
+        cd "$2" && id=$("$1" create Next) && "$1" start "$id" &&
+            "$1" add-note abc123 Done && "$1" close abc123 && "$1" prune
+    ' _ "$TK" "$dir/other"
+    assert_status 0
+    assert_contains 'Pruned abc123'
+    assert_contains 'Pruned old001'
+    grep -qx 'status: in_progress' "$project"/.tickets/*.md || fail 'new task not started'
+    diff -r "$dir/before" "$dir/other/.tickets" || fail 'chain changed the unpinned project'
+    rm -rf "$dir"
+}
+
+test_literal_graph_ids() {
+    local dir
+    dir=$(new_workspace)
+    # These are distinct IDs even though awk can interpret each as the number 1.
+    write_ticket_file "$dir" 000001 closed One
+    write_ticket_file "$dir" 1e0000 closed Two '[000001]'
+    write_ticket_file "$dir" 01e000 open Three '[ 1e0000 , 000001 ]' 2 0001e0
+    write_ticket_file "$dir" 0001e0 closed Ancestor
+    write_ticket_file "$dir" 000008 closed Sibling '[]' 2 0001e0
+    run_in_dir "$dir" "$TK" dep 000001 01e00
+    assert_status 1
+    assert_contains 'dependency would create a cycle'
+    run_in_dir "$dir" "$TK" delete 1e0000
+    assert_status 1
+    assert_contains 'dependency of 01e000'
+    run_in_dir "$dir" "$TK" prune
+    assert_status 0
+    assert_contains 'Retained 3 closed ticket(s)'
+    assert_contains 'Pruned 000008'
+    run_in_dir "$dir" "$TK" undep 01e00 1e0000
+    assert_status 0
+    grep -Fxq 'deps: [000001]' "$dir/.tickets/01e000.md" || fail 'wrong numeric dependency removed'
+    run_in_dir "$dir" "$TK" delete 1e0000
+    assert_status 0
+    write_ticket_file "$dir" 01e000 open Three '[1e0000]'
+    run_in_dir "$dir" "$TK" close 01e000
+    assert_status 1
+    assert_contains "missing dependency '1e0000'"
+    write_ticket_file "$dir" 01e000 open Three '[000001, 000001]'
+    run_in_dir "$dir" "$TK" undep 01e000 000001
+    assert_status 1
+    assert_contains 'duplicate dependency 000001'
+    write_ticket_file "$dir" 01e000 open Three '[1e0000]' 2 1e0000
+    run_in_dir "$dir" "$TK" undep 01e000 1e0000
+    assert_status 1
+    assert_contains "missing parent '1e0000'"
+    mv "$dir/.tickets/01e000.md" "$dir/.tickets/1e0000.md"
+    run_in_dir "$dir" "$TK" prune
+    assert_status 1
+    assert_contains 'filename does not match frontmatter id 01e000'
     rm -rf "$dir"
 }
 
@@ -973,6 +1268,187 @@ test_draft_remains_unfinished_after_prune() {
     assert_status 1
     assert_contains '[draft] - Proposal'
     assert_not_contains 'Research'
+    rm -rf "$dir"
+}
+
+test_create_started() {
+    local dir id
+    dir=$(new_workspace)
+    run_in_dir "$dir" "$TK" create --start --draft invalid
+    assert_status 1
+    assert_contains 'cannot be combined'
+    run_in_dir "$dir" "$TK" create --draft invalid --start
+    assert_status 1
+    assert_contains 'cannot be combined'
+    [[ ! -e $dir/.tickets ]] || fail 'invalid create initialized the store'
+
+    write_ticket_file "$dir" root01 open Root
+    # A two-step implementation cannot pass this pre-publication check.
+    cat > "$dir/probe" <<'EOF'
+mv() {
+    [[ ! -e $2 ]] && grep -qx 'status: in_progress' "$1" || return 1
+    command mv "$@"
+}
+EOF
+    run_in_dir "$dir" env BASH_ENV="$dir/probe" "$TK" create --start -p 1 --parent root -d Details -- '- started'
+    assert_status 0
+    id=$LAST_OUTPUT
+    [[ $id =~ ^[a-z0-9]{6}$ ]] || fail 'create --start did not print only the ID'
+    run_in_dir "$dir" "$TK" show "$id"
+    assert_status 0
+    assert_contains 'status: in_progress'
+    assert_contains 'parent: root01'
+    assert_contains 'priority: 1'
+    assert_contains '# - started'
+    assert_contains Details
+    rm -rf "$dir"
+}
+
+test_close_with_note() {
+    local dir file text
+    dir=$(new_workspace)
+    write_ticket_file "$dir" task01 in_progress Task
+    file="$dir/.tickets/task01.md"
+    chmod 640 "$file"
+    run_in_dir "$dir" "$TK" add-note task01 previous
+    assert_status 0
+    # Observe the public file and its replacement at the only rename.
+    cat > "$dir/probe" <<'EOF'
+cat() {
+    [[ ! -e .tickets/.lock ]] || return 1
+    command cat "$@"
+}
+ln() {
+    [[ ! -e linked ]] || return 1
+    : > linked
+    command ln "$@"
+}
+mv() {
+    [[ -s .tickets/.lock && ! -e renamed ]] || return 1
+    grep -qx 'status: in_progress' "$2" && ! grep -qx 'last line' "$2" || return 1
+    grep -qx 'status: closed' "$1" && grep -qx 'last line' "$1" || return 1
+    : > renamed
+    command mv "$@"
+}
+EOF
+    text=$'first line: $var \\path\n\nlast line'
+    run_in_dir "$dir" env BASH_ENV="$dir/probe" "$TK" close ask --note - <<< "$text"
+    assert_status 0
+    assert_contains 'Updated task01 -> closed'
+    [[ -f $dir/renamed && -f $dir/linked ]] || fail 'expected a single locked publication'
+    [[ $(file_mode "$file") == 640 ]] || fail 'close --note changed permissions'
+    [[ $(grep -c '^## Notes' "$file") == 1 ]] || fail 'duplicated notes heading'
+    [[ $(<"$file") == *previous*"$text" ]] || fail 'changed previous or multiline note'
+
+    cp "$file" "$dir/closed"
+    for text in "$text" conflicting; do
+        run_in_dir "$dir" "$TK" close task01 --note "$text"
+        assert_status 1
+        assert_contains 'already closed'
+        assert_contains 'note not added'
+        assert_contains 'tk show task01'
+        assert_contains 'tk add-note task01'
+    done
+    run_in_dir "$dir" "$TK" close task01
+    assert_status 0
+    assert_contains 'already closed'
+    cmp -s "$file" "$dir/closed" || fail 'retry changed a closed ticket'
+    run_in_dir "$dir" "$TK" reopen task01
+    assert_status 0
+    run_in_dir "$dir" "$TK" close task01 --note='- fixed again'
+    assert_status 0
+    grep -Fxq -- '- fixed again' "$file" || fail 'leading dash was not preserved'
+    rm -rf "$dir"
+}
+
+test_close_note_stdin_integrity() {
+    local dir
+    dir=$(new_workspace)
+    write_ticket_file "$dir" task01 open Task
+    cp -R "$dir/.tickets" "$dir/before"
+
+    printf 'first line\nbefore\000after\n' > "$dir/input"
+    run_in_dir "$dir" "$TK" close task01 --note - < "$dir/input"
+    assert_status 1
+    assert_contains 'NUL'
+    diff -r "$dir/before" "$dir/.tickets" || fail 'NUL-contaminated note changed the store'
+
+    # A failed reader may already have emitted nonblank text.
+    echo 'cat() { printf partial; return 23; }' > "$dir/probe"
+    run_in_dir "$dir" env BASH_ENV="$dir/probe" "$TK" close task01 --note - </dev/null
+    assert_status 1
+    diff -r "$dir/before" "$dir/.tickets" || fail 'partial stdin changed the store'
+
+    printf 'line %06d: a large multiline closing note\n' {1..4096} > "$dir/input"
+    run_in_dir "$dir" "$TK" close task01 --note - < "$dir/input"
+    assert_status 0
+    grep -qx 'status: closed' "$dir/.tickets/task01.md" || fail 'large note did not close ticket'
+    tail -n 4096 "$dir/.tickets/task01.md" > "$dir/actual"
+    cmp -s "$dir/input" "$dir/actual" || fail 'large multiline note was not preserved'
+    rm -rf "$dir"
+}
+
+test_close_note_failures_are_atomic() {
+    local dir
+    dir=$(new_workspace)
+    write_ticket_file "$dir" task01 open Task
+    cp -R "$dir/.tickets" "$dir/before"
+    run_in_dir "$dir" "$TK" close task01 --note
+    assert_status 1
+    run_in_dir "$dir" "$TK" close task01 --note ''
+    assert_status 1
+    run_in_dir "$dir" "$TK" close task01 --note=
+    assert_status 1
+    run_in_dir "$dir" "$TK" close task01 --note - </dev/null
+    assert_status 1
+    run_in_dir "$dir" "$TK" close task01 --note '   '
+    assert_status 1
+    run_in_dir "$dir" "$TK" close task01 --note --bad-flag
+    assert_status 1
+    run_in_dir "$dir" "$TK" close task01 --unknown
+    assert_status 1
+    run_in_dir "$dir" "$TK" close task01 --note text --note=again
+    assert_status 1
+    run_in_dir "$dir" "$TK" close task01 --note=first --note second
+    assert_status 1
+    run_in_dir "$dir" "$TK" close task01 --note text extra
+    assert_status 1
+    run_in_dir "$dir" "$TK" close task01 --note $'invalid\r\ntext'
+    assert_status 1
+    assert_contains 'CRLF'
+    diff -r "$dir/before" "$dir/.tickets" || fail 'invalid note changed the store'
+
+    # Fail after the change was staged, but before the rename can publish it.
+    cat > "$dir/probe" <<'EOF'
+mv() {
+    grep -qx 'status: closed' "$1" && grep -qx staged "$1" && echo 'refusing publication' >&2
+    return 1
+}
+EOF
+    run_in_dir "$dir" env BASH_ENV="$dir/probe" "$TK" close task01 --note staged
+    assert_status 1
+    assert_contains 'refusing publication'
+    diff -r "$dir/before" "$dir/.tickets" || fail 'failed rename changed the store'
+    rm -rf "$dir"
+}
+
+test_competing_close_notes() {
+    local dir p1 p2 s1=0 s2=0 winner loser
+    dir=$(new_workspace)
+    write_ticket_file "$dir" task01 open Task
+    (cd "$dir" && TZ=UTC0 "$TK" close task --note one >one.log 2>&1) & p1=$!
+    (cd "$dir" && TZ=EST5 "$TK" close task --note two >two.log 2>&1) & p2=$!
+    wait "$p1" || s1=$?
+    wait "$p2" || s2=$?
+    case $s1:$s2 in
+        0:1) winner=one; loser=two ;;
+        1:0) winner=two; loser=one ;;
+        *) fail "expected exactly one closer to succeed, got $s1:$s2" ;;
+    esac
+    grep -q 'already closed; note not added' "$dir/$loser.log" || fail 'unexpected losing close error'
+    grep -qx 'status: closed' "$dir/.tickets/task01.md" || fail 'ticket not closed'
+    [[ $(grep -Fxc "$winner" "$dir/.tickets/task01.md") == 1 ]] || fail 'winning note not recorded exactly once'
+    ! grep -qx "$loser" "$dir/.tickets/task01.md" || fail 'losing note was published'
     rm -rf "$dir"
 }
 
@@ -1393,40 +1869,69 @@ test_prune_all_closed_returns_success() {
 }
 
 test_prune_stops_on_late_parser_failure() {
-    local dir fake_bin real_awk counter
+    local dir fake_bin real_awk mode
     dir=$(new_workspace)
     fake_bin="$dir/fake-bin"
-    counter="$dir/dep-reads"
     real_awk=$(command -v awk)
     mkdir -p "$fake_bin"
 
     write_ticket_file "$dir" act001 open "Active" "[cls001]"
     write_ticket_file "$dir" cls001 closed "Closed dependency"
+    write_ticket_file "$dir" old001 closed "Would be pruned"
+    cp -R "$dir/.tickets" "$dir/before"
 
-    cat > "$fake_bin/awk" <<EOF
+    # Fail after emitting real metadata, or truncate a successful response.
+    cat > "$fake_bin/awk" <<'EOF'
 #!/usr/bin/env bash
-real_awk="$real_awk"
-counter="$counter"
-active_file="$dir/.tickets/act001.md"
-if [[ "\$*" == *"field=deps"* && "\${!#}" == "\$active_file" ]]; then
-    count=0
-    [[ -f "\$counter" ]] && count=\$(<"\$counter")
-    count=\$((count + 1))
-    printf '%s\n' "\$count" > "\$counter"
-    if [[ \$count -ge 3 ]]; then
-        echo "late awk failure" >&2
-        exit 23
-    fi
-fi
-exec "\$real_awk" "\$@"
+case $FAULT in
+    late) "$REAL_AWK" "$@"; echo 'late awk failure' >&2; exit 23 ;;
+    interrupted) "$REAL_AWK" "$@" | head -n 1; kill -TERM "$$" ;;
+    partial) "$REAL_AWK" "$@" | head -n 1 ;;
+    manifest) head -n 2 | "$REAL_AWK" "$@" ;;
+    cut_row) "$REAL_AWK" "$@" | sed '1s/:.*//' ;;
+    extra) "$REAL_AWK" "$@"; echo 'extra' ;;
+    temp) [[ ${!#} == */.tk.tmp.* ]] && exit 0; exec "$REAL_AWK" "$@" ;;
+esac
 EOF
     chmod +x "$fake_bin/awk"
 
-    run_in_dir "$dir" env PATH="$fake_bin:$PATH" "$TK" prune
+    for mode in late interrupted partial manifest cut_row extra; do
+        run_in_dir "$dir" env PATH="$fake_bin:$PATH" REAL_AWK="$real_awk" FAULT="$mode" "$TK" prune
+        assert_status 1
+        if [[ $mode == late ]]; then assert_contains 'late awk failure'; fi
+        if [[ $mode == manifest ]]; then assert_contains 'incomplete ticket validation'; fi
+        [[ -f "$dir/.tickets/cls001.md" ]] || fail "prune deleted a reachable ticket after parser failure"
+        diff -r "$dir/before" "$dir/.tickets" || fail 'prune changed the store after parser failure'
+        run_in_dir "$dir" env PATH="$fake_bin:$PATH" REAL_AWK="$real_awk" FAULT="$mode" "$TK" close act001
+        assert_status 1
+        diff -r "$dir/before" "$dir/.tickets" || fail 'close changed the store after parser failure'
+    done
+    run_in_dir "$dir" env PATH="$fake_bin:$PATH" REAL_AWK="$real_awk" FAULT=temp "$TK" add-note act001 no
     assert_status 1
-    assert_contains "late awk failure"
-    [[ -f "$dir/.tickets/cls001.md" ]] || fail "prune deleted a reachable ticket after parser failure"
+    diff -r "$dir/before" "$dir/.tickets" || fail 'published an unvalidated temporary ticket'
+    rm -rf "$dir"
+}
 
+test_validation_reads_every_file_to_eof() {
+    local dir file
+    dir=$(new_workspace)
+    write_ticket_file "$dir" cls001 closed Closed
+    file="$dir/.tickets/zzz999.md"
+    : > "$file"
+    run_in_dir "$dir" "$TK" prune
+    assert_status 1
+    assert_contains "invalid ticket 'zzz999'"
+    write_ticket_file "$dir" zzz999 open Active
+    printf 'body\r\n' >> "$file"
+    run_in_dir "$dir" "$TK" prune
+    assert_status 1
+    assert_contains 'CRLF'
+    write_ticket_file "$dir" zzz999 open Active
+    chmod 000 "$file"
+    run_in_dir "$dir" "$TK" prune
+    assert_status 1
+    chmod 600 "$file"
+    [[ -f $dir/.tickets/cls001.md ]] || fail 'prune skipped a late invalid or unreadable ticket'
     rm -rf "$dir"
 }
 
@@ -1755,12 +2260,26 @@ main() {
     run_test test_closed_filters_before_applying_limit
     run_test test_commands_reject_unexpected_arguments
     run_test test_writer_lock_waits_and_recovers
+    run_test test_lock_publication_is_atomic
+    run_test test_legacy_lock_compatibility
+    run_test test_lock_publication_failure
+    run_test test_writer_lock_across_timezones
+    run_test test_large_store_bounded_arguments
+    run_test test_status_padding_is_consistent
     run_test test_concurrent_writers_are_serialized
+    run_test test_concurrent_workflows_on_large_store
+    run_test test_pinned_chains_and_global_prune
+    run_test test_literal_graph_ids
     run_test test_atomic_updates_preserve_permissions
     run_test test_create_show_and_status_flow
     run_test test_draft_creation_and_transitions
     run_test test_draft_queue_filters_and_dependencies
     run_test test_draft_remains_unfinished_after_prune
+    run_test test_create_started
+    run_test test_close_with_note
+    run_test test_close_note_stdin_integrity
+    run_test test_close_note_failures_are_atomic
+    run_test test_competing_close_notes
     run_test test_status_updates_are_true_noops
     run_test test_dep_and_undep_flow
     run_test test_undep_repairs_dangling_dependency
@@ -1774,6 +2293,7 @@ main() {
     run_test test_prune_keeps_reachable_closed_tickets
     run_test test_prune_all_closed_returns_success
     run_test test_prune_stops_on_late_parser_failure
+    run_test test_validation_reads_every_file_to_eof
     run_test test_invalid_ticket_validation_blocks_mutations
     run_test test_destructive_commands_fail_closed_on_invalid_store
     run_test test_dependency_cycles_are_rejected_and_repairable
