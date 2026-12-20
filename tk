@@ -164,6 +164,9 @@ lock_owner_is_alive() {
 reap_stale_store_lock() {
     local expected_owner="$1"
     local reaper="$STORE_LOCK_PATH.reaper"
+    # A legacy writer can be suspended between opening .lock and writing
+    # its token. No amount of waiting proves that an empty lock is stale.
+    [[ -n $expected_owner ]] || return 0
 
     # Only one process may reap a stale lock. A leftover reaper blocks
     # automatic recovery rather than risking removal of a new live lock.
@@ -200,7 +203,7 @@ acquire_store_lock() {
         return 1
     fi
 
-    local attempt delay retries=40 empty_reads=0 previous_owner="" link_failures=0
+    local attempt delay retries=40 previous_owner="" link_failures=0
     for ((attempt = 0; attempt <= retries + 1; attempt++)); do
         if [[ -L $STORE_LOCK_PATH || -d $STORE_LOCK_PATH || -p $STORE_LOCK_PATH ||
               -S $STORE_LOCK_PATH || -b $STORE_LOCK_PATH || -c $STORE_LOCK_PATH ]]; then
@@ -232,11 +235,8 @@ acquire_store_lock() {
         # Check liveness only for a repeated owner, avoiding a ps storm
         # when several contenders see the same short-lived lock.
         if read_store_lock; then
-            if [[ -z $STORE_LOCK_OWNER ]]; then
-                # Older writers created the lock before writing their token.
-                (( empty_reads += 1 ))
-                if (( empty_reads > retries )); then reap_stale_store_lock ""; fi
-            elif [[ $STORE_LOCK_OWNER == "$previous_owner" ]] && ! lock_owner_is_alive "$STORE_LOCK_OWNER"; then
+            if [[ -n $STORE_LOCK_OWNER && $STORE_LOCK_OWNER == "$previous_owner" ]] &&
+               ! lock_owner_is_alive "$STORE_LOCK_OWNER"; then
                 reap_stale_store_lock "$STORE_LOCK_OWNER"
             fi
             previous_owner=$STORE_LOCK_OWNER
@@ -248,7 +248,11 @@ acquire_store_lock() {
         sleep "$delay"
     done
 
-    echo "Error: ticket store is busy; retry the command" >&2
+    if read_store_lock && [[ -z $STORE_LOCK_OWNER ]]; then
+        echo "Error: empty ticket-store lock '$STORE_LOCK_PATH'; a legacy writer may be initializing. Retry later. Remove it only after stopping all writers and verifying it is still empty." >&2
+    else
+        echo "Error: ticket store is busy; retry the command" >&2
+    fi
     return 1
 }
 
@@ -1114,7 +1118,15 @@ cmd_close() {
         return 1
     fi
     # Do not hold the writer lock while waiting for input.
-    if (( from_stdin )); then note=$(cat) || return 1; fi
+    if (( from_stdin )); then
+        # Bash strips NULs in command substitution. Map them to CR, which
+        # is already forbidden in tickets, and reject both before locking.
+        note=$(cat | LC_ALL=C tr '\000' '\015') || return 1
+        if [[ $note == *$'\r'* ]]; then
+            echo 'Error: --note stdin cannot contain NUL bytes or carriage returns (CRLF)' >&2
+            return 1
+        fi
+    fi
     if [[ $note != *[![:space:]]* ]]; then
         print_argument_error close 'Error: --note requires nonblank text'
         return 1
@@ -2165,8 +2177,10 @@ Examples:
   $cmd create "Publish GitHub release" --parent abc123
   $cmd dep publish-id changelog-id   # publish is blocked by changelog
 
-Writes require filesystem hard links in the ticket store. When mixing with
-older writers, use the same timezone; they compare local start times exactly.
+Writes require filesystem hard links in the ticket store. Stop all older
+writers before upgrading, even in the same timezone. An empty legacy .lock
+is never removed automatically. Stop all writers and verify the lock is
+still empty before removing it manually.
 
 For a single atomic change:
   $cmd create "Write tests" --start
@@ -2245,7 +2259,8 @@ EOF
 
 Close a ticket by full or unambiguous partial ID. Plain close is a successful
 no-op if already closed. With --note, append a timestamped note and close in
-one atomic change. Use --note - for stdin or --note=<text> for a leading dash.
+one atomic change. Use --note - for LF text on stdin (no NUL bytes) or
+--note=<text> for a leading dash.
 If already closed, --note fails without adding anything. Check '$cmd show <id>'
 before retrying, or use '$cmd add-note <id>' to append to a closed ticket.
 

@@ -10,7 +10,9 @@ Installation is just putting `tk` somewhere on your `PATH`.
 
 `tk` requires Bash 4 or newer. Linux and Windows with WSL normally provide a suitable Bash. macOS ships an older Bash, so install a current Bash (for example with Homebrew) and ensure it appears first on `PATH`.
 
-Writes require a filesystem that supports hard links within the ticket store. If you run older versions of `tk` alongside this one, use the same timezone for every writer. Older versions compare local process start times exactly and may mistake a live lock in another timezone for a stale one.
+Writes require a filesystem that supports hard links within the ticket store. **Stop all old writers before upgrading**, then switch all agents to the new version before resuming writes. Sharing a timezone is not enough to make mixed-version writes safe.
+
+Older writers could pause after creating an empty `.lock` but before identifying themselves. `tk` now waits briefly and refuses to remove an empty lock automatically. If it persists, stop all writers and verify that the lock is still empty before removing it manually. Locks with a known dead owner are still recovered automatically.
 
 Add something like this to your AGENTS.md:
 
@@ -93,7 +95,7 @@ id=$(tk create "Write tests" --start)
 tk close "$id" --note "Tests passed"
 ```
 
-For multiline text use `tk close abc123 --note - < results.txt`. Input is read before locking. Use `tk close abc123 --note="- verified"` for a literal leading dash. Provide one nonblank note.
+For multiline text use `tk close abc123 --note - < results.txt`. Input is read before locking and must be LF text without NUL bytes. Use `tk close abc123 --note="- verified"` for a literal leading dash. Provide one nonblank note.
 
 Plain `tk close <id>` still succeeds if already closed. **`close --note` fails on an already closed ticket** without adding a note, even on an identical retry. Check `tk show <id>` if the outcome was uncertain. Use `tk add-note <id>` to append to a closed ticket, or `tk reopen <id>` to resume work and later close with another note.
 

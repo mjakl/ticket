@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+unset TICKETS_DIR  # Never inherit a caller's pinned store.
 
 ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 TK="$ROOT_DIR/tk"
@@ -732,10 +733,22 @@ test_writer_lock_waits_and_recovers() {
     assert_status 0
     [[ ! -e "$dir/.tickets/.lock" ]] || fail "expected stale lock recovery"
 
-    : > "$dir/.tickets/.lock"
-    run_in_dir "$dir" "$TK" status "$id" open
-    assert_status 0
-    [[ ! -e "$dir/.tickets/.lock" ]] || fail "expected incomplete lock recovery"
+    # Hold the legacy writer's descriptor open across the entire retry
+    # window, then resume writing through it. The path must still refer
+    # to the same file, and the contender must not have changed the ticket.
+    local token
+    token=$(process_token "$$")
+    {
+        run_in_dir "$dir" "$TK" close "$id"
+        assert_status 1
+        assert_contains 'empty ticket-store lock'
+        assert_contains 'stopping all writers'
+        [[ -f $dir/.tickets/.lock && ! -s $dir/.tickets/.lock ]] || fail 'empty legacy lock displaced'
+        printf '%s\n' "$token" >&9
+    } 9> "$dir/.tickets/.lock"
+    [[ $(<"$dir/.tickets/.lock") == "$token" ]] || fail 'legacy writer lost its lock'
+    grep -qx 'status: open' "$dir/.tickets/$id.md" || fail 'contender wrote under an empty lock'
+    rm -f "$dir/.tickets/.lock"
 
     printf '%s\n' '99999999:stale process' > "$dir/.tickets/.lock"
     mkdir "$dir/.tickets/.lock.reaper"
@@ -1345,6 +1358,33 @@ EOF
     run_in_dir "$dir" "$TK" close task01 --note='- fixed again'
     assert_status 0
     grep -Fxq -- '- fixed again' "$file" || fail 'leading dash was not preserved'
+    rm -rf "$dir"
+}
+
+test_close_note_stdin_integrity() {
+    local dir
+    dir=$(new_workspace)
+    write_ticket_file "$dir" task01 open Task
+    cp -R "$dir/.tickets" "$dir/before"
+
+    printf 'first line\nbefore\000after\n' > "$dir/input"
+    run_in_dir "$dir" "$TK" close task01 --note - < "$dir/input"
+    assert_status 1
+    assert_contains 'NUL'
+    diff -r "$dir/before" "$dir/.tickets" || fail 'NUL-contaminated note changed the store'
+
+    # A failed reader may already have emitted nonblank text.
+    echo 'cat() { printf partial; return 23; }' > "$dir/probe"
+    run_in_dir "$dir" env BASH_ENV="$dir/probe" "$TK" close task01 --note - </dev/null
+    assert_status 1
+    diff -r "$dir/before" "$dir/.tickets" || fail 'partial stdin changed the store'
+
+    printf 'line %06d: a large multiline closing note\n' {1..4096} > "$dir/input"
+    run_in_dir "$dir" "$TK" close task01 --note - < "$dir/input"
+    assert_status 0
+    grep -qx 'status: closed' "$dir/.tickets/task01.md" || fail 'large note did not close ticket'
+    tail -n 4096 "$dir/.tickets/task01.md" > "$dir/actual"
+    cmp -s "$dir/input" "$dir/actual" || fail 'large multiline note was not preserved'
     rm -rf "$dir"
 }
 
@@ -2237,6 +2277,7 @@ main() {
     run_test test_draft_remains_unfinished_after_prune
     run_test test_create_started
     run_test test_close_with_note
+    run_test test_close_note_stdin_integrity
     run_test test_close_note_failures_are_atomic
     run_test test_competing_close_notes
     run_test test_status_updates_are_true_noops
