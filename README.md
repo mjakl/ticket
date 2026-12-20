@@ -45,7 +45,7 @@ Commands:
   blocked                  List open/in-progress tickets with unresolved deps
   done                     Exit 0 when all tickets are closed, 1 otherwise
   closed [--limit N]       List recently closed tickets (default 20, by mtime)
-  prune                    Keep non-closed tickets, their descendants, and references; delete the rest
+  prune                    Remove unreachable closed tickets across the entire store
   delete <id>              Delete one unreferenced ticket
   show <id>                Display ticket
   add-note <id> [text]     Append timestamped note (or pipe via stdin)
@@ -80,6 +80,28 @@ Backticks, quotes, and $VARIABLES stay literal with the quoted EOF marker.
 EOF
 ```
 
+### Chaining commands and switching projects
+
+Use `&&` so a failed step stops the chain. Each command takes its own lock: other writers can run between steps, and a later failure does not roll back earlier changes.
+
+```bash
+id=$(tk create "Write tests") && tk start "$id"
+tk add-note abc123 "Tests passed" && tk close abc123
+tk close abc123 && tk close def456
+```
+
+By default, `tk` searches from the current directory. Before changing projects, pin an **absolute** `TICKETS_DIR` from the intended project root. The subshell keeps the override local to this workflow:
+
+```bash
+(
+  export TICKETS_DIR="$PWD/.tickets" &&
+  cd /path/to/other-project &&
+  tk add-note abc123 "Integration verified" && tk close abc123
+)
+```
+
+Use `tk close abc123 && tk prune` only when you want **global cleanup of the selected store**, not just the last ticket or its tree. Prune keeps non-closed tickets and all their descendants, then follows parent and dependency links transitively from that set. It deletes all other closed tickets, including unrelated closed trees.
+
 ## Testing
 
 Run the regression suite from the repository root:
@@ -101,7 +123,6 @@ The tests use temporary workspaces and exercise the CLI end-to-end, including ti
 - Supports literal partial ID matching using 1-6 lowercase letters or digits (e.g. `tk show 1a2` matches `1a2b3c`)
 - `dep tree` marks repeated dependencies as `(shared)` unless you use `--full`
 - `done` is useful in automation: it exits `0` when every ticket is `closed`, and `1` while any ticket remains `draft`, `open`, or `in_progress`
-- `prune` keeps non-closed tickets and all their descendants, then follows dependency and parent links transitively from that set. Unreferenced, fully closed trees are removed in one pass
 - `delete` refuses to remove tickets that are still referenced via `deps` or `parent`
 - `undep` is idempotent when the dependency is already absent and can remove a stored dependency after its target file is gone
 - Mutating commands use a store-wide writer lock, wait briefly for another writer, recover locks from dead owners, and fail clearly if the store remains busy; after an interrupted stale-lock recovery, remove `.tickets/.lock.reaper` only after confirming no writer is active

@@ -355,6 +355,14 @@ test_subcommand_help_does_not_need_ticket_store() {
     local dir
     dir=$(new_workspace)
 
+    run_in_dir "$dir" "$TK" help
+    assert_status 0
+    assert_contains "export TICKETS_DIR=\"\$PWD/.tickets\""
+    assert_contains '&& tk close'
+    run_in_dir "$dir" "$TK" help prune
+    assert_status 0
+    assert_contains 'entire selected store'
+
     run_in_dir "$dir" "$TK" create --help
     assert_status 0
     assert_contains "Usage: tk create [title] [options]"
@@ -794,6 +802,118 @@ test_concurrent_writers_are_serialized() {
     assert_contains "Concurrent note one"
     assert_contains "Concurrent note two"
 
+    rm -rf "$dir"
+}
+
+test_concurrent_workflows_on_large_store() {
+    local dir i id prev deps pid
+    local -a pids=()
+    dir=$(new_workspace)
+    for ((i=0; i<112; i++)); do
+        printf -v id 't%05d' "$i"
+        deps='[]'
+        if (( i > 0 )); then deps="[$prev]"; fi
+        write_ticket_file "$dir" "$id" open "Task $i" "$deps"
+        prev=$id
+    done
+
+    # Each agent appends to the same ticket, then closes its own task.
+    for i in {1..6}; do
+        (
+            cd "$dir"
+            "$TK" add-note t00000 "Agent $i" && "$TK" close "t0000$i"
+        ) >"$dir/agent-$i" 2>&1 &
+        pids+=("$!")
+    done
+    for pid in "${pids[@]}"; do wait "$pid" || fail "concurrent workflow failed"; done
+    for i in {1..6}; do
+        [[ $(grep -Fxc "Agent $i" "$dir/.tickets/t00000.md") == 1 ]] || fail "lost or duplicated note $i"
+        grep -qx 'status: closed' "$dir/.tickets/t0000$i.md" || fail "lost close $i"
+    done
+    run_in_dir "$dir" "$TK" dep t00000 t00111
+    assert_status 1
+    assert_contains 'dependency would create a cycle'
+    run_in_dir "$dir" "$TK" prune
+    assert_status 0
+    assert_contains 'Retained 6 closed ticket(s)'
+    write_ticket_file "$dir" t00000 open 'Introduce a long cycle' '[t00111]'
+    run_in_dir "$dir" "$TK" prune
+    assert_status 1
+    assert_contains 'dependency cycle involving'
+    [[ ! -e $dir/.tickets/.lock ]] || fail 'concurrent writers left the store locked'
+    rm -rf "$dir"
+}
+
+test_pinned_chains_and_global_prune() {
+    local dir project
+    dir=$(new_workspace)
+    project="$dir/project with spaces\\061"
+    write_ticket_file "$project" abc123 open Task
+    write_ticket_file "$project" old001 closed Unrelated
+    write_ticket_file "$dir/other" abc123 open Other
+    write_ticket_file "$dir/other" old001 closed Other
+    cp -R "$dir/other/.tickets" "$dir/before"
+
+    run_in_dir "$project" bash -c '
+        export TICKETS_DIR="$PWD/.tickets"
+        cd "$2" && "$1" add-note abc "" && "$1" close abc
+    ' _ "$TK" "$dir/other"
+    assert_status 1
+    assert_contains 'no note provided'
+    grep -qx 'status: open' "$project/.tickets/abc123.md" || fail 'failed note should stop the chain'
+    run_in_dir "$project" bash -c '
+        export TICKETS_DIR="$PWD/.tickets"
+        cd "$2" && id=$("$1" create Next) && "$1" start "$id" &&
+            "$1" add-note abc123 Done && "$1" close abc123 && "$1" prune
+    ' _ "$TK" "$dir/other"
+    assert_status 0
+    assert_contains 'Pruned abc123'
+    assert_contains 'Pruned old001'
+    grep -qx 'status: in_progress' "$project"/.tickets/*.md || fail 'new task not started'
+    diff -r "$dir/before" "$dir/other/.tickets" || fail 'chain changed the unpinned project'
+    rm -rf "$dir"
+}
+
+test_literal_graph_ids() {
+    local dir
+    dir=$(new_workspace)
+    # These are distinct IDs even though awk can interpret each as the number 1.
+    write_ticket_file "$dir" 000001 closed One
+    write_ticket_file "$dir" 1e0000 closed Two '[000001]'
+    write_ticket_file "$dir" 01e000 open Three '[ 1e0000 , 000001 ]' 2 0001e0
+    write_ticket_file "$dir" 0001e0 closed Ancestor
+    write_ticket_file "$dir" 000008 closed Sibling '[]' 2 0001e0
+    run_in_dir "$dir" "$TK" dep 000001 01e00
+    assert_status 1
+    assert_contains 'dependency would create a cycle'
+    run_in_dir "$dir" "$TK" delete 1e0000
+    assert_status 1
+    assert_contains 'dependency of 01e000'
+    run_in_dir "$dir" "$TK" prune
+    assert_status 0
+    assert_contains 'Retained 3 closed ticket(s)'
+    assert_contains 'Pruned 000008'
+    run_in_dir "$dir" "$TK" undep 01e00 1e0000
+    assert_status 0
+    grep -Fxq 'deps: [000001]' "$dir/.tickets/01e000.md" || fail 'wrong numeric dependency removed'
+    run_in_dir "$dir" "$TK" delete 1e0000
+    assert_status 0
+    write_ticket_file "$dir" 01e000 open Three '[1e0000]'
+    run_in_dir "$dir" "$TK" close 01e000
+    assert_status 1
+    assert_contains "missing dependency '1e0000'"
+    write_ticket_file "$dir" 01e000 open Three '[000001, 000001]'
+    run_in_dir "$dir" "$TK" undep 01e000 000001
+    assert_status 1
+    assert_contains 'duplicate dependency 000001'
+    write_ticket_file "$dir" 01e000 open Three '[1e0000]' 2 1e0000
+    run_in_dir "$dir" "$TK" undep 01e000 1e0000
+    assert_status 1
+    assert_contains "missing parent '1e0000'"
+    mv "$dir/.tickets/01e000.md" "$dir/.tickets/1e0000.md"
+    run_in_dir "$dir" "$TK" prune
+    assert_status 1
+    assert_contains 'filename does not match frontmatter id 01e000'
     rm -rf "$dir"
 }
 
@@ -1393,40 +1513,65 @@ test_prune_all_closed_returns_success() {
 }
 
 test_prune_stops_on_late_parser_failure() {
-    local dir fake_bin real_awk counter
+    local dir fake_bin real_awk mode
     dir=$(new_workspace)
     fake_bin="$dir/fake-bin"
-    counter="$dir/dep-reads"
     real_awk=$(command -v awk)
     mkdir -p "$fake_bin"
 
     write_ticket_file "$dir" act001 open "Active" "[cls001]"
     write_ticket_file "$dir" cls001 closed "Closed dependency"
+    write_ticket_file "$dir" old001 closed "Would be pruned"
+    cp -R "$dir/.tickets" "$dir/before"
 
-    cat > "$fake_bin/awk" <<EOF
+    # Fail after emitting real metadata, or truncate a successful response.
+    cat > "$fake_bin/awk" <<'EOF'
 #!/usr/bin/env bash
-real_awk="$real_awk"
-counter="$counter"
-active_file="$dir/.tickets/act001.md"
-if [[ "\$*" == *"field=deps"* && "\${!#}" == "\$active_file" ]]; then
-    count=0
-    [[ -f "\$counter" ]] && count=\$(<"\$counter")
-    count=\$((count + 1))
-    printf '%s\n' "\$count" > "\$counter"
-    if [[ \$count -ge 3 ]]; then
-        echo "late awk failure" >&2
-        exit 23
-    fi
-fi
-exec "\$real_awk" "\$@"
+case $FAULT in
+    late) "$REAL_AWK" "$@"; echo 'late awk failure' >&2; exit 23 ;;
+    interrupted) "$REAL_AWK" "$@" | head -n 1; kill -TERM "$$" ;;
+    partial) "$REAL_AWK" "$@" | head -n 1 ;;
+    temp) [[ ${!#} == */.tk.tmp.* ]] && exit 0; exec "$REAL_AWK" "$@" ;;
+esac
 EOF
     chmod +x "$fake_bin/awk"
 
-    run_in_dir "$dir" env PATH="$fake_bin:$PATH" "$TK" prune
+    for mode in late interrupted partial; do
+        run_in_dir "$dir" env PATH="$fake_bin:$PATH" REAL_AWK="$real_awk" FAULT="$mode" "$TK" prune
+        assert_status 1
+        if [[ $mode == late ]]; then assert_contains 'late awk failure'; fi
+        [[ -f "$dir/.tickets/cls001.md" ]] || fail "prune deleted a reachable ticket after parser failure"
+        diff -r "$dir/before" "$dir/.tickets" || fail 'prune changed the store after parser failure'
+        run_in_dir "$dir" env PATH="$fake_bin:$PATH" REAL_AWK="$real_awk" FAULT="$mode" "$TK" close act001
+        assert_status 1
+        diff -r "$dir/before" "$dir/.tickets" || fail 'close changed the store after parser failure'
+    done
+    run_in_dir "$dir" env PATH="$fake_bin:$PATH" REAL_AWK="$real_awk" FAULT=temp "$TK" add-note act001 no
     assert_status 1
-    assert_contains "late awk failure"
-    [[ -f "$dir/.tickets/cls001.md" ]] || fail "prune deleted a reachable ticket after parser failure"
+    diff -r "$dir/before" "$dir/.tickets" || fail 'published an unvalidated temporary ticket'
+    rm -rf "$dir"
+}
 
+test_validation_reads_every_file_to_eof() {
+    local dir file
+    dir=$(new_workspace)
+    write_ticket_file "$dir" cls001 closed Closed
+    file="$dir/.tickets/zzz999.md"
+    : > "$file"
+    run_in_dir "$dir" "$TK" prune
+    assert_status 1
+    assert_contains "invalid ticket 'zzz999'"
+    write_ticket_file "$dir" zzz999 open Active
+    printf 'body\r\n' >> "$file"
+    run_in_dir "$dir" "$TK" prune
+    assert_status 1
+    assert_contains 'CRLF'
+    write_ticket_file "$dir" zzz999 open Active
+    chmod 000 "$file"
+    run_in_dir "$dir" "$TK" prune
+    assert_status 1
+    chmod 600 "$file"
+    [[ -f $dir/.tickets/cls001.md ]] || fail 'prune skipped a late invalid or unreadable ticket'
     rm -rf "$dir"
 }
 
@@ -1756,6 +1901,9 @@ main() {
     run_test test_commands_reject_unexpected_arguments
     run_test test_writer_lock_waits_and_recovers
     run_test test_concurrent_writers_are_serialized
+    run_test test_concurrent_workflows_on_large_store
+    run_test test_pinned_chains_and_global_prune
+    run_test test_literal_graph_ids
     run_test test_atomic_updates_preserve_permissions
     run_test test_create_show_and_status_flow
     run_test test_draft_creation_and_transitions
@@ -1774,6 +1922,7 @@ main() {
     run_test test_prune_keeps_reachable_closed_tickets
     run_test test_prune_all_closed_returns_success
     run_test test_prune_stops_on_late_parser_failure
+    run_test test_validation_reads_every_file_to_eof
     run_test test_invalid_ticket_validation_blocks_mutations
     run_test test_destructive_commands_fail_closed_on_invalid_store
     run_test test_dependency_cycles_are_rejected_and_repairable

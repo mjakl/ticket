@@ -12,14 +12,11 @@ set -euo pipefail
 
 # Find .tickets directory by walking parent directories
 find_tickets_dir() {
-    # Explicit env var takes priority
-    [[ -n "${TICKETS_DIR:-}" ]] && { echo "$TICKETS_DIR"; return 0; }
-
     # Walk parents looking for .tickets
     local dir="$PWD"
     while [[ "$dir" != "/" ]]; do
         if [[ -d "$dir/.tickets" ]]; then
-            echo "$dir/.tickets"
+            printf '%s\n' "$dir/.tickets"
             return 0
         fi
         dir=$(dirname "$dir")
@@ -49,7 +46,12 @@ init_tickets_dir() {
     [[ " $MISSING_STORE_OK_COMMANDS " == *" $cmd "* ]] && allow_missing_store=1
     [[ "$cmd" == "dep" && "${2:-}" == "tree" ]] && allow_missing_store=1
 
-    if TICKETS_DIR=$(find_tickets_dir); then
+    # Keep explicit paths literal, including backslashes and trailing whitespace.
+    if [[ -n ${TICKETS_DIR:-} ]] || TICKETS_DIR=$(find_tickets_dir); then
+        # Avoid option or awk assignment syntax for relative paths.
+        if [[ $TICKETS_DIR == -* || $TICKETS_DIR =~ ^[a-zA-Z_][a-zA-Z_0-9]*= ]]; then
+            TICKETS_DIR="./$TICKETS_DIR"
+        fi
         # For read commands, verify the directory exists
         if [[ $is_write_cmd -eq 0 ]] && [[ ! -d "$TICKETS_DIR" ]]; then
             echo "Error: tickets directory '$TICKETS_DIR' does not exist" >&2
@@ -103,13 +105,17 @@ STORE_LOCK_PATH=""
 STORE_LOCK_TOKEN=""
 STORE_LAST_TEMP=""
 STORE_TEMP_FILES=()
-STORE_MD_ENTRIES=()
+
+# Another writer may release the lock between the stat and the open. A
+# failed read is not an empty token and must never authorize removal.
+read_store_lock() {
+    [[ -f $STORE_LOCK_PATH && ! -L $STORE_LOCK_PATH ]] &&
+        { STORE_LOCK_OWNER=$(<"$STORE_LOCK_PATH"); } 2>/dev/null
+}
 
 release_store_lock() {
     [[ $STORE_LOCK_HELD -eq 1 ]] || return 0
-    local current=""
-    [[ -f "$STORE_LOCK_PATH" && ! -L "$STORE_LOCK_PATH" ]] && current=$(<"$STORE_LOCK_PATH")
-    if [[ "$current" == "$STORE_LOCK_TOKEN" ]]; then
+    if read_store_lock && [[ $STORE_LOCK_OWNER == "$STORE_LOCK_TOKEN" ]]; then
         rm -f "$STORE_LOCK_PATH"
     fi
     STORE_LOCK_HELD=0
@@ -117,7 +123,8 @@ release_store_lock() {
 
 cleanup_store_state() {
     local tmp
-    for tmp in "${STORE_TEMP_FILES[@]}"; do
+    # The + expansion handles empty arrays under nounset on Bash < 4.4.
+    for tmp in ${STORE_TEMP_FILES[@]+"${STORE_TEMP_FILES[@]}"}; do
         [[ -e "$tmp" || -L "$tmp" ]] && rm -f "$tmp"
     done
     release_store_lock
@@ -136,7 +143,13 @@ lock_owner_is_alive() {
     local token="$1"
     local pid="${token%%:*}"
     [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
-    [[ "$(process_identity "$pid" 2>/dev/null || true)" == "$token" ]]
+    local identity
+    if identity=$(process_identity "$pid"); then
+        [[ $identity == "$token" ]]
+    else
+        # A failed ps alone is not evidence that a live owner is gone.
+        kill -0 "$pid" 2>/dev/null
+    fi
 }
 
 reap_stale_store_lock() {
@@ -150,9 +163,7 @@ reap_stale_store_lock() {
         return 0
     fi
 
-    local current_owner=""
-    [[ -f "$STORE_LOCK_PATH" && ! -L "$STORE_LOCK_PATH" ]] && current_owner=$(<"$STORE_LOCK_PATH")
-    if [[ "$current_owner" == "$expected_owner" ]] && ! lock_owner_is_alive "$current_owner"; then
+    if read_store_lock && [[ $STORE_LOCK_OWNER == "$expected_owner" ]] && ! lock_owner_is_alive "$expected_owner"; then
         rm -f "$STORE_LOCK_PATH"
     fi
     rmdir "$reaper" 2>/dev/null || true
@@ -166,12 +177,25 @@ acquire_store_lock() {
         return 1
     }
 
-    local attempt owner
-    for ((attempt = 0; attempt <= 21; attempt++)); do
-        if (set -o noclobber; printf '%s\n' "$STORE_LOCK_TOKEN" > "$STORE_LOCK_PATH") 2>/dev/null; then
+    local attempt delay retries=40 empty_reads=0 previous_owner=""
+    for ((attempt = 0; attempt <= retries + 1; attempt++)); do
+        # Never try a noclobber redirect into a symlink or special file.
+        if [[ -L $STORE_LOCK_PATH || -d $STORE_LOCK_PATH || -p $STORE_LOCK_PATH ||
+              -S $STORE_LOCK_PATH || -b $STORE_LOCK_PATH || -c $STORE_LOCK_PATH ]]; then
+            echo "Error: invalid ticket-store lock" >&2
+            return 1
+        fi
+        if [[ ! -e $STORE_LOCK_PATH ]] &&
+           (set -o noclobber; printf '%s\n' "$STORE_LOCK_TOKEN" > "$STORE_LOCK_PATH") 2>/dev/null; then
             if ! chmod 644 "$STORE_LOCK_PATH"; then
                 rm -f "$STORE_LOCK_PATH"
                 echo "Error: could not initialize ticket-store lock" >&2
+                return 1
+            fi
+            # A writer suspended between creation and writing its token may
+            # have had its empty lock recovered. Never proceed as a non-owner.
+            if ! read_store_lock || [[ $STORE_LOCK_OWNER != "$STORE_LOCK_TOKEN" ]]; then
+                echo "Error: lost ticket-store lock during initialization" >&2
                 return 1
             fi
             STORE_LOCK_HELD=1
@@ -182,25 +206,23 @@ acquire_store_lock() {
             return 0
         fi
 
-        if [[ ! -e "$STORE_LOCK_PATH" && ! -L "$STORE_LOCK_PATH" ]]; then
-            continue
+        # Check liveness only for a repeated owner, avoiding a ps storm
+        # when several contenders see the same short-lived lock.
+        if read_store_lock; then
+            if [[ -z $STORE_LOCK_OWNER ]]; then
+                # Allow a full retry window for a writer still initializing.
+                (( empty_reads += 1 ))
+                if (( empty_reads > retries )); then reap_stale_store_lock ""; fi
+            elif [[ $STORE_LOCK_OWNER == "$previous_owner" ]] && ! lock_owner_is_alive "$STORE_LOCK_OWNER"; then
+                reap_stale_store_lock "$STORE_LOCK_OWNER"
+            fi
+            previous_owner=$STORE_LOCK_OWNER
         fi
-        if [[ ! -f "$STORE_LOCK_PATH" || -L "$STORE_LOCK_PATH" ]]; then
-            echo "Error: invalid ticket-store lock" >&2
-            return 1
-        fi
-
-        owner=$(<"$STORE_LOCK_PATH")
-        if [[ -n "$owner" ]] && ! lock_owner_is_alive "$owner"; then
-            reap_stale_store_lock "$owner"
-            [[ ! -e "$STORE_LOCK_PATH" ]] && continue
-        elif [[ -z "$owner" && $attempt -eq 20 ]]; then
-            reap_stale_store_lock "$owner"
-            [[ ! -e "$STORE_LOCK_PATH" ]] && continue
-        fi
-
-        [[ $attempt -ge 20 ]] && break
-        sleep 0.05
+        [[ -e $STORE_LOCK_PATH ]] || continue
+        (( attempt < retries )) || break
+        # Stagger contenders rather than waking the entire queue together.
+        printf -v delay '0.%03d' "$((20 + RANDOM % 41))"
+        sleep "$delay"
     done
 
     echo "Error: ticket store is busy; retry the command" >&2
@@ -256,11 +278,17 @@ load_ticket_files() {
     local -a candidates=("$TICKETS_DIR"/*.md)
     shopt -u nullglob dotglob
 
-    STORE_MD_ENTRIES=("${candidates[@]}")
     TICKET_FILES=()
-    local file
+    (( ${#candidates[@]} )) || return 0
+    local file id
     for file in "${candidates[@]}"; do
-        [[ -f "$file" && ! -L "$file" ]] && TICKET_FILES+=("$file")
+        if [[ -f "$file" && ! -L "$file" ]]; then
+            TICKET_FILES+=("$file")
+        elif [[ ${1:-} == strict ]]; then
+            id=${file##*/}
+            printf "Error: invalid ticket '%s': expected a regular file\n" "${id%.md}" >&2
+            return 1
+        fi
     done
     return 0
 }
@@ -292,8 +320,9 @@ ticket_path() {
 
     local file candidate
     local -a matches=()
-    load_ticket_files || return 1
-    for file in "${TICKET_FILES[@]}"; do
+    # Writers already enumerated and validated the store under the lock.
+    if (( ! STORE_LOCK_HELD )); then load_ticket_files || return 1; fi
+    for file in ${TICKET_FILES[@]+"${TICKET_FILES[@]}"}; do
         [[ -f "$file" && ! -L "$file" ]] || continue
         candidate=${file##*/}
         # Like basename, keep the suffix if it is the entire filename.
@@ -328,188 +357,176 @@ yaml_field() {
     ' "$file"
 }
 
-validate_ticket_file() {
-    local file="$1"
-    local expected_id="${2:-}"
-    if [[ -z "$expected_id" ]]; then
-        expected_id="${file##*/}"
-        expected_id="${expected_id%.md}"
-    fi
-
-    if [[ ! -f "$file" || -L "$file" ]]; then
-        printf "Error: invalid ticket '%s': expected a regular file\n" "$expected_id" >&2
-        return 1
-    fi
-    if [[ ! "$expected_id" =~ ^[a-z0-9]{6}$ ]]; then
-        printf "Error: invalid ticket '%s': filename must be 6 lowercase letters or digits\n" "$expected_id" >&2
-        return 1
-    fi
-
-    awk -v expected_id="$expected_id" -v status_pattern="^(${VALID_STATUSES// /|})$" '
+# Explicit getline visits even empty files, distinguishes read errors from EOF,
+# and takes paths literally from ARGV (not awk assignments or escaped -v values).
+# A replacement file uses the same parser, but has no store graph of its own.
+parse_tickets() {
+    local mode=$1 expected_id=$2
+    shift 2
+    LC_ALL=C awk -v mode="$mode" -v expected="$expected_id" -v status_pattern="^(${VALID_STATUSES// /|})$" '
     function fail(message) {
-        if (!failed) printf "Error: invalid ticket \047%s\047: %s\n", expected_id, message > "/dev/stderr"
-        failed = 1
+        printf "Error: invalid ticket \047%s\047: %s\n", id, message > "/dev/stderr"
         exit 1
     }
     function canonical_id(value) {
         return length(value) == 6 && value ~ /^[a-z0-9]+$/
     }
-    function remember(key, value) {
-        counts[key]++
-        if (counts[key] > 1) fail("duplicate " key " field")
-        fields[key] = value
-    }
-    index($0, "\r") { fail("CRLF line endings are not supported") }
-    NR == 1 {
-        if ($0 != "---") fail("missing opening frontmatter delimiter")
-        in_front = 1
-        next
-    }
-    in_front && $0 == "---" {
-        closed_front = 1
-        in_front = 0
-        next
-    }
-    in_front {
-        separator = index($0, ":")
-        if (!separator) next
-        key = substr($0, 1, separator - 1)
-        value = substr($0, separator + 1)
-        sub(/^ */, "", value)
-        sub(/ *$/, "", value)
-        if (key == "id" || key == "status" || key == "deps" || key == "created" || key == "priority" || key == "parent") {
-            remember(key, value)
+    function read_fields(file, fields,    line, rc, n, closed, separator, key, value) {
+        while ((rc = (getline line < file)) > 0) {
+            if (index(line, "\r")) fail("CRLF line endings are not supported")
+            if (++n == 1) {
+                if (line != "---") fail("missing opening frontmatter delimiter")
+                continue
+            }
+            if (closed) continue
+            if (line == "---") { closed = 1; continue }
+            separator = index(line, ":")
+            if (!separator) continue
+            key = substr(line, 1, separator - 1)
+            if (!(key in required) && key != "parent") continue
+            if (key in fields) fail("duplicate " key " field")
+            value = substr(line, separator + 1)
+            sub(/^ */, "", value); sub(/ *$/, "", value)
+            fields[key] = value
+        }
+        if (rc < 0 || close(file) != 0) fail("cannot read ticket file")
+        if (!closed) fail("missing closing frontmatter delimiter")
+        for (key in required) {
+            if (!(key in fields)) fail("missing " key " field")
         }
     }
-    END {
-        if (failed) exit 1
-        if (!closed_front) fail("missing closing frontmatter delimiter")
-
-        required[1] = "id"; required[2] = "status"; required[3] = "deps"
-        required[4] = "created"; required[5] = "priority"
-        for (i = 1; i <= 5; i++) {
-            key = required[i]
-            if (counts[key] != 1) fail("missing " key " field")
-        }
-
+    function parse(file, node,    fields, deps, count, values, seen, i, dep, list) {
+        read_fields(file, fields)
         if (!canonical_id(fields["id"])) fail("id must be 6 lowercase letters or digits")
-        if (fields["id"] != expected_id) fail("filename does not match frontmatter id " fields["id"])
+        if (":" fields["id"] != node) fail("filename does not match frontmatter id " fields["id"])
         if (fields["status"] !~ status_pattern) fail("invalid status " fields["status"])
         if (fields["priority"] !~ /^[0-4]$/) fail("priority must be an integer from 0 to 4")
         if (fields["created"] == "") fail("created field cannot be empty")
-        if (counts["parent"] == 1 && !canonical_id(fields["parent"])) fail("parent must be a 6-character ticket id")
+        if ("parent" in fields && !canonical_id(fields["parent"])) fail("parent must be a 6-character ticket id")
 
         deps = fields["deps"]
         if (deps !~ /^\[.*\]$/) fail("invalid deps list")
-        sub(/^\[/, "", deps); sub(/\]$/, "", deps)
-        sub(/^ */, "", deps); sub(/ *$/, "", deps)
+        sub(/^\[ */, "", deps); sub(/ *\]$/, "", deps)
         if (deps != "") {
             count = split(deps, values, ",")
             for (i = 1; i <= count; i++) {
                 dep = values[i]
                 sub(/^ */, "", dep); sub(/ *$/, "", dep)
                 if (!canonical_id(dep)) fail("dependency ids must be 6 lowercase letters or digits")
-                if (seen_dep[dep]++) fail("duplicate dependency " dep)
+                if (seen[":" dep]++) fail("duplicate dependency " dep)
+                list = list (i == 1 ? "" : " ") dep
+                edge[node, i] = ":" dep
+            }
+        }
+        degree[node] = count + 0
+        parent[node] = ":" fields["parent"]
+        if (mode != "single") printf "%s:%s:%s:%s\n", id, fields["status"], fields["parent"], list
+    }
+    function missing(v, relation, w) {
+        printf "Error: ticket \047%s\047 references missing %s \047%s\047\n", substr(v, 2), relation, substr(w, 2) > "/dev/stderr"
+        exit 1
+    }
+    function validate_graph(    root, v, w, depth, stack, state, pos) {
+        for (v in degree) {
+            if (parent[v] != ":" && !(parent[v] in degree)) missing(v, "parent", parent[v])
+        }
+        if (mode == "repair") return
+
+        # Iterative DFS: an edge to the active path closes a cycle. Visit
+        # each edge once, without recursion limits on deep dependency chains.
+        for (root in degree) {
+            if (state[root] == "done") continue
+            depth = 1
+            stack[depth] = root
+            while (depth) {
+                v = stack[depth]
+                state[v] = "active"
+                if (++pos[v] > degree[v]) {
+                    state[v] = "done"
+                    depth--
+                    continue
+                }
+                w = edge[v, pos[v]]
+                if (!(w in degree)) missing(v, "dependency", w)
+                if (state[w] == "active") {
+                    printf "Error: dependency cycle involving \047%s\047 and \047%s\047\n", substr(v, 2), substr(w, 2) > "/dev/stderr"
+                    exit 1
+                }
+                if (state[w] != "done") stack[++depth] = w
             }
         }
     }
-    ' "$file"
+    BEGIN {
+        required["id"] = required["status"] = required["deps"] = required["created"] = required["priority"] = 1
+        for (arg = 1; arg < ARGC; arg++) {
+            id = ARGV[arg]
+            sub(/^.*\//, "", id); sub(/\.md$/, "", id)
+            if (mode == "single") id = expected
+            if (!canonical_id(id)) fail("filename must be 6 lowercase letters or digits")
+            # Never let awk compare numeric-looking IDs as numbers.
+            node = ":" id
+            if (node in degree) fail("duplicate ticket ID")
+            parse(ARGV[arg], node)
+        }
+        if (mode != "single") validate_graph()
+        print "OK"
+        exit
+    }
+    ' "$@"
 }
 
-dependency_values() {
-    local list="$1"
-    list="${list#[}"
-    list="${list%]}"
-    list="${list// /}"
-    [[ -z "$list" ]] && return 0
+validate_ticket_file() {
+    local file=$1 id=$2 result
+    if [[ ! -f "$file" || -L "$file" ]]; then
+        printf "Error: invalid ticket '%s': expected a regular file\n" "$id" >&2
+        return 1
+    fi
+    result=$(parse_tickets single "$id" "$file") || return 1
+    if [[ $result != OK ]]; then
+        echo 'Error: incomplete ticket validation' >&2
+        return 1
+    fi
+}
 
-    local value
-    local -a values
-    IFS=',' read -r -a values <<< "$list"
-    for value in "${values[@]}"; do
-        printf '%s\n' "$value"
+# Only consume metadata after a successful exit AND a complete response.
+# IDs, statuses and space-separated dependency IDs cannot contain colons.
+declare -A STORE_STATUS=() STORE_PARENT=() STORE_DEPS=()
+validate_store() {
+    local mode=$1 result i id status parent deps
+    local -a rows
+    load_ticket_files strict || return 1
+    local count=${#TICKET_FILES[@]}
+    (( count )) || return 0
+    result=$(parse_tickets "$mode" '' "${TICKET_FILES[@]}") || return 1
+    mapfile -t rows <<< "$result" || return 1
+    if [[ ${#rows[@]} -ne $((count + 1)) || ${rows[count]} != OK ]]; then
+        echo 'Error: incomplete ticket validation' >&2
+        return 1
+    fi
+    for ((i = 0; i < count; i++)); do
+        IFS=: read -r id status parent deps <<< "${rows[i]}" || return 1
+        if [[ ${TICKET_FILES[i]} != "$TICKETS_DIR/$id.md" ]]; then
+            echo 'Error: unexpected ticket validation result' >&2
+            return 1
+        fi
+        STORE_STATUS[$id]=$status
+        STORE_PARENT[$id]=$parent
+        STORE_DEPS[$id]=$deps
     done
 }
 
 dependency_reaches() {
-    local start="$1"
-    local target="$2"
-    local current file deps next
-    local head=0
+    local start=$1 target=$2 current next head=0
     local -a queue=("$start")
     local -A seen=()
-
-    while [[ $head -lt ${#queue[@]} ]]; do
-        current="${queue[$head]}"
-        ((head += 1))
-        [[ "$current" == "$target" ]] && return 0
-        [[ -n "${seen[$current]:-}" ]] && continue
-        seen["$current"]=1
-
-        file="$TICKETS_DIR/$current.md"
-        [[ -f "$file" && ! -L "$file" ]] || continue
-        deps=$(yaml_field "$file" "deps") || return 2
-        while IFS= read -r next; do
-            [[ -n "$next" && -z "${seen[$next]:-}" ]] && queue+=("$next")
-        done < <(dependency_values "$deps")
+    while (( head < ${#queue[@]} )); do
+        current=${queue[head++]}
+        [[ $current == "$target" ]] && return 0
+        [[ -n ${seen[$current]:-} ]] && continue
+        seen[$current]=1
+        for next in ${STORE_DEPS[$current]}; do queue+=("$next"); done
     done
     return 1
-}
-
-validate_store() {
-    local mode="${1:-strict}"
-    load_ticket_files || return 1
-
-    local file id parent deps dep source reach_status
-    local -A present=()
-    for file in "${STORE_MD_ENTRIES[@]}"; do
-        validate_ticket_file "$file" || return 1
-        id="${file##*/}"
-        id="${id%.md}"
-        if [[ -n "${present[$id]:-}" ]]; then
-            printf "Error: duplicate ticket ID '%s'\n" "$id" >&2
-            return 1
-        fi
-        present["$id"]=1
-    done
-
-    for file in "${TICKET_FILES[@]}"; do
-        id="${file##*/}"
-        id="${id%.md}"
-        parent=$(yaml_field "$file" "parent") || return 1
-        if [[ -n "$parent" && -z "${present[$parent]:-}" ]]; then
-            printf "Error: ticket '%s' references missing parent '%s'\n" "$id" "$parent" >&2
-            return 1
-        fi
-
-        deps=$(yaml_field "$file" "deps") || return 1
-        while IFS= read -r dep; do
-            [[ -z "$dep" ]] && continue
-            if [[ "$mode" != "repair" && -z "${present[$dep]:-}" ]]; then
-                printf "Error: ticket '%s' references missing dependency '%s'\n" "$id" "$dep" >&2
-                return 1
-            fi
-        done < <(dependency_values "$deps")
-    done
-
-    if [[ "$mode" != "repair" ]]; then
-        for file in "${TICKET_FILES[@]}"; do
-            source="${file##*/}"
-            source="${source%.md}"
-            deps=$(yaml_field "$file" "deps") || return 1
-            while IFS= read -r dep; do
-                [[ -z "$dep" ]] && continue
-                if dependency_reaches "$dep" "$source"; then
-                    printf "Error: dependency cycle involving '%s' and '%s'\n" "$source" "$dep" >&2
-                    return 1
-                else
-                    reach_status=$?
-                    [[ $reach_status -eq 2 ]] && return 1
-                fi
-            done < <(dependency_values "$deps")
-        done
-    fi
-    return 0
 }
 
 # Update a YAML field through an atomic, permission-preserving replacement.
@@ -518,7 +535,7 @@ update_yaml_field() {
     local field="$2"
     local value="$3"
     local tmp
-    prepare_rewrite_temp "$file" || return 1
+    new_store_temp || return 1
     tmp="$STORE_LAST_TEMP"
 
     if ! awk -v field="$field" -v value="$value" '
@@ -542,103 +559,19 @@ update_yaml_field() {
     ' "$file" > "$tmp"; then
         return 1
     fi
-    validate_ticket_file "$tmp" "$(basename "$file" .md)" || return 1
+    local full_id=${file##*/}
+    validate_ticket_file "$tmp" "${full_id%.md}" || return 1
     preserve_ticket_mode "$file" "$tmp"
     mv "$tmp" "$file"
 }
 
-array_contains() {
-    local list="$1"
-    local item="$2"
-    local value
-
-    list="${list#[}"
-    list="${list%]}"
-    list="${list// /}"
-    [[ -z "$list" ]] && return 1
-
-    local -a values
-    IFS=',' read -r -a values <<< "$list"
-    for value in "${values[@]}"; do
-        [[ "$value" == "$item" ]] && return 0
-    done
-    return 1
-}
-
-array_append() {
-    local list="$1"
-    local item="$2"
-
-    if [[ "$list" == "[]" || -z "${list// }" ]]; then
-        echo "[$item]"
-    else
-        echo "${list%]}, $item]"
-    fi
-}
-
-array_remove() {
-    local list="$1"
-    local item="$2"
-    local value out=""
-
-    list="${list#[}"
-    list="${list%]}"
-    list="${list// /}"
-    [[ -z "$list" ]] && {
-        echo "[]"
-        return 0
-    }
-
-    local -a values
-    IFS=',' read -r -a values <<< "$list"
-    for value in "${values[@]}"; do
-        [[ -z "$value" || "$value" == "$item" ]] && continue
-        if [[ -z "$out" ]]; then
-            out="$value"
-        else
-            out="$out, $value"
-        fi
-    done
-
-    [[ -z "$out" ]] && echo "[]" || echo "[$out]"
-}
-
 ticket_references() {
-    local target="$1"
-
-    load_ticket_files || return 1
-    [[ ${#TICKET_FILES[@]} -eq 0 ]] && return 0
-
-    awk -v target="$target" '
-        BEGIN { FS=": "; in_front=0 }
-        FNR==1 {
-            if (prev_file) store()
-            id=""; parent=""; deps=""; in_front=0
-            prev_file=FILENAME
-        }
-        FNR == 1 && /^---$/ { in_front = 1; next }
-        in_front && /^---$/ { in_front = 0; next }
-        in_front && /^id:/ { id = $2 }
-        in_front && /^parent:/ { parent = $2 }
-        in_front && /^deps:/ {
-            deps = $2
-            gsub(/[\[\] ]/, "", deps)
-        }
-        function store(    i, n, dep) {
-            if (id == "") return
-            if (parent == target) printf "parent:%s\n", id
-            if (deps != "") {
-                n = split(deps, arr, ",")
-                for (i = 1; i <= n; i++) {
-                    dep = arr[i]
-                    if (dep == target) printf "dep:%s\n", id
-                }
-            }
-        }
-        END {
-            if (prev_file) store()
-        }
-    ' "${TICKET_FILES[@]}"
+    local target=$1 file id
+    for file in "${TICKET_FILES[@]}"; do
+        id=${file##*/}; id=${id%.md}
+        if [[ ${STORE_PARENT[$id]} == "$target" ]]; then printf 'parent:%s\n' "$id"; fi
+        if [[ " ${STORE_DEPS[$id]} " == *" $target "* ]]; then printf 'dep:%s\n' "$id"; fi
+    done
 }
 
 format_references() {
@@ -1024,7 +957,7 @@ cmd_update() {
                 return 1
             fi
             visited[$ancestor]=1
-            ancestor=$(yaml_field "$TICKETS_DIR/$ancestor.md" parent) || return 1
+            ancestor=${STORE_PARENT[$ancestor]}
         done
     fi
     new_store_temp || return 1
@@ -1067,8 +1000,8 @@ cmd_status() {
 
     local file current_status resolved_id
     file=$(ticket_path "$id") || return 1
-    resolved_id=$(basename "$file" .md)
-    current_status=$(yaml_field "$file" "status")
+    resolved_id=${file##*/}; resolved_id=${resolved_id%.md}
+    current_status=${STORE_STATUS[$resolved_id]}
 
     if [[ "$current_status" == "$status" ]]; then
         echo "Ticket $resolved_id is already $status"
@@ -1284,36 +1217,26 @@ cmd_dep() {
     # Verify dependency exists and resolve to full ID
     local dep_file
     dep_file=$(ticket_path "$dep_id") || return 1
-    dep_id=$(basename "$dep_file" .md)
-
-    if [[ "$(basename "$file" .md)" == "$dep_id" ]]; then
+    dep_id=${dep_file##*/}; dep_id=${dep_id%.md}
+    id=${file##*/}; id=${id%.md}
+    if [[ $id == "$dep_id" ]]; then
         echo "Error: a ticket cannot depend on itself" >&2
         return 1
     fi
 
-    # Get current deps
-    local current_deps
-    current_deps=$(yaml_field "$file" "deps")
-
-    # Add dep if not already present
-    if array_contains "$current_deps" "$dep_id"; then
+    local deps=${STORE_DEPS[$id]}
+    if [[ " $deps " == *" $dep_id "* ]]; then
         echo "Dependency already exists"
         return 0
     fi
-
-    local source_id
-    source_id=$(basename "$file" .md)
-    if dependency_reaches "$dep_id" "$source_id"; then
-        printf "Error: dependency would create a cycle: %s -> %s\n" "$source_id" "$dep_id" >&2
+    if dependency_reaches "$dep_id" "$id"; then
+        printf "Error: dependency would create a cycle: %s -> %s\n" "$id" "$dep_id" >&2
         return 1
-    else
-        local reach_status=$?
-        [[ $reach_status -eq 2 ]] && return 1
     fi
 
-    update_yaml_field "$file" "deps" "$(array_append "$current_deps" "$dep_id")"
-
-    echo "Added dependency: $(basename "$file" .md) -> $dep_id"
+    deps="${deps:+$deps }$dep_id"
+    update_yaml_field "$file" deps "[${deps// /, }]"
+    echo "Added dependency: $id -> $dep_id"
 }
 
 cmd_queue() {
@@ -1653,28 +1576,16 @@ cmd_prune() {
 
     acquire_store_lock || return 1
     validate_store strict || return 1
-    load_ticket_files
-    [[ ${#TICKET_FILES[@]} -eq 0 ]] && {
-        echo "No closed tickets to prune"
-        return 0
-    }
-
-    local -A file_by_id=() reachable=() children=() refs=() in_tree=()
-    local -a closed_ids=() queue=()
-    local file id status current ref_id parent deps
+    local -A reachable=() children=() in_tree=()
+    local -a closed_ids=() queue=() remove=()
+    local file id current ref_id parent
     local head=0 count=0 retained=0
 
-    for file in "${TICKET_FILES[@]}"; do
-        id=${file##*/}
-        id=${id%.md}
-        status=$(yaml_field "$file" "status")
-        file_by_id["$id"]="$file"
-        parent=$(yaml_field "$file" parent) || return 1
-        deps=$(yaml_field "$file" deps) || return 1
-        # All entries are validated IDs; store adjacency lists separated by spaces.
-        refs[$id]="$parent $(dependency_values "$deps")"
+    for file in ${TICKET_FILES[@]+"${TICKET_FILES[@]}"}; do
+        id=${file##*/}; id=${id%.md}
+        parent=${STORE_PARENT[$id]}
         if [[ -n "$parent" ]]; then children[$parent]+=" $id"; fi
-        if [[ "$status" == "closed" ]]; then
+        if [[ ${STORE_STATUS[$id]} == closed ]]; then
             closed_ids+=("$id")
         else
             queue+=("$id")
@@ -1704,8 +1615,13 @@ cmd_prune() {
         [[ -n "${reachable[$current]:-}" ]] && continue
         reachable["$current"]=1
 
-        for ref_id in ${refs[$current]}; do queue+=("$ref_id"); done
+        for ref_id in ${STORE_PARENT[$current]} ${STORE_DEPS[$current]}; do queue+=("$ref_id"); done
     done
+
+    for id in "${closed_ids[@]}"; do
+        if [[ -z ${reachable[$id]:-} ]]; then remove+=("$TICKETS_DIR/$id.md"); fi
+    done
+    if (( ${#remove[@]} )); then rm -f "${remove[@]}"; fi
 
     for id in "${closed_ids[@]}"; do
         if [[ -n "${reachable[$id]:-}" ]]; then
@@ -1714,7 +1630,6 @@ cmd_prune() {
             continue
         fi
 
-        rm -f "${file_by_id[$id]}"
         echo "Pruned $id"
         ((count += 1))
     done
@@ -1858,49 +1773,30 @@ cmd_undep() {
     local file
     file=$(ticket_path "$id") || return 1
 
-    local current_deps dep_file candidate
-    current_deps=$(yaml_field "$file" "deps")
+    id=${file##*/}; id=${id%.md}
     read -r dep_id <<< "$dep_id"
     validate_id_fragment "$dep_id" || return 1
 
-    local raw_deps match_count=0 matched_id=""
-    raw_deps="${current_deps#[}"
-    raw_deps="${raw_deps%]}"
-    raw_deps="${raw_deps// /}"
-    local -a dep_ids=()
-    [[ -n "$raw_deps" ]] && IFS=',' read -r -a dep_ids <<< "$raw_deps"
-
-    if array_contains "$current_deps" "$dep_id"; then
-        matched_id="$dep_id"
-        match_count=1
-    else
-        for candidate in "${dep_ids[@]}"; do
-            if [[ "$candidate" == *"$dep_id"* ]]; then
-                matched_id="$candidate"
-                ((match_count += 1))
+    # Match the stored edges, including any whose target has disappeared.
+    local candidate matched_id="" remaining=""
+    for candidate in ${STORE_DEPS[$id]}; do
+        if [[ $candidate == *"$dep_id"* ]]; then
+            if [[ -n $matched_id ]]; then
+                printf "Error: ambiguous ID '%s' matches multiple stored dependencies\n" "$dep_id" >&2
+                return 1
             fi
-        done
-    fi
-
-    if [[ $match_count -gt 1 ]]; then
-        printf "Error: ambiguous ID '%s' matches multiple stored dependencies\n" "$dep_id" >&2
-        return 1
-    elif [[ $match_count -eq 1 ]]; then
-        dep_id="$matched_id"
-    elif dep_file=$(ticket_path "$dep_id" 2>/dev/null); then
-        dep_id=$(basename "$dep_file" .md)
-    else
+            matched_id=$candidate
+        else
+            remaining+="${remaining:+, }$candidate"
+        fi
+    done
+    if [[ -z $matched_id ]]; then
         echo "Dependency not found"
         return 0
     fi
 
-    if ! array_contains "$current_deps" "$dep_id"; then
-        echo "Dependency not found"
-        return 0
-    fi
-
-    update_yaml_field "$file" "deps" "$(array_remove "$current_deps" "$dep_id")"
-    echo "Removed dependency: $(basename "$file" .md) -/-> $dep_id"
+    update_yaml_field "$file" deps "[$remaining]"
+    echo "Removed dependency: $id -/-> $matched_id"
 }
 
 cmd_show() {
@@ -2105,11 +2001,12 @@ cmd_add_note() {
         printf '\n## Notes\n' >> "$tmp"
     fi
     printf '\n**%s**\n\n%s\n' "$timestamp" "$note" >> "$tmp"
-    validate_ticket_file "$tmp" "$(basename "$file" .md)" || return 1
+    local full_id=${file##*/}
+    validate_ticket_file "$tmp" "${full_id%.md}" || return 1
     preserve_ticket_mode "$file" "$tmp"
     mv "$tmp" "$file"
 
-    echo "Note added to $(basename "$file" .md)"
+    echo "Note added to ${full_id%.md}"
 }
 
 cmd_help() {
@@ -2169,7 +2066,7 @@ Commands:
   blocked                  List open/in-progress tickets with unresolved deps
   done                     Exit 0 when all tickets are closed, 1 otherwise
   closed [--limit N]       List recently closed tickets (default 20, by mtime)
-  prune                    Keep non-closed tickets, their descendants, and references; delete the rest
+  prune                    Remove unreachable closed tickets across the entire store
   delete <id>              Delete one unreferenced ticket
   show <id>                Display ticket
   add-note <id> [text]     Append timestamped note (or pipe via stdin)
@@ -2181,6 +2078,16 @@ Examples:
   $cmd create "Draft changelog" --parent abc123
   $cmd create "Publish GitHub release" --parent abc123
   $cmd dep publish-id changelog-id   # publish is blocked by changelog
+
+Chain with && to stop on failure. Each command locks separately; there is no rollback.
+  id=\$($cmd create "Write tests") && $cmd start "\$id"
+  $cmd add-note abc123 "Tests passed" && $cmd close abc123
+
+Before changing projects, pin the absolute store path from the project root:
+  ( export TICKETS_DIR="\$PWD/.tickets" && cd /path/to/other-project && $cmd close abc123 )
+
+Use '$cmd close abc123 && $cmd prune' only for global cleanup: prune covers the
+entire selected store, not just the last ticket or its tree.
 EOF
             ;;
         init)
@@ -2380,8 +2287,9 @@ EOF
             print_usage prune
             cat << EOF
 
-Keep non-closed tickets and all their descendants. Follow parent and
-dependency links from those tickets to retain their references. Delete the rest.
+Prune the entire selected store, not just the last ticket or its tree.
+Keep non-closed tickets and all their descendants, then follow parent and
+dependency links transitively from that set. Delete all other closed tickets.
 
 Example:
   $cmd prune
