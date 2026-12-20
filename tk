@@ -249,10 +249,17 @@ acquire_store_lock() {
         sleep "$delay"
     done
 
-    if read_store_lock && [[ -z $STORE_LOCK_OWNER ]]; then
+    # Diagnose the final observation only; never authorize recovery here.
+    if ! read_store_lock; then
+        echo "[E_LOCK] Error: cannot read ticket-store lock .lock; check permissions. Do not remove an unreadable lock." >&2
+    elif [[ -z $STORE_LOCK_OWNER ]]; then
         echo "[E_LOCK] Error: empty ticket-store lock '$STORE_LOCK_PATH'; a legacy writer may be initializing. Retry later. Remove it only after stopping all writers and verifying it is still empty." >&2
-    else
+    elif lock_owner_is_alive "$STORE_LOCK_OWNER"; then
         echo "[E_BUSY] Error: ticket store is busy; no tickets changed by this command. Wait briefly, then retry." >&2
+    elif [[ -e $STORE_LOCK_PATH.reaper || -L $STORE_LOCK_PATH.reaper ]]; then
+        echo "[E_LOCK] Error: .lock.reaper blocks stale lock recovery; stop all writers and verify recovery is inactive before removing an empty .lock.reaper directory." >&2
+    else
+        echo "[E_LOCK] Error: cannot confirm a live lock owner; stop all writers and check .lock and store permissions." >&2
     fi
     return 1
 }
@@ -721,6 +728,10 @@ print_usage() {
 
 print_argument_error() {
     local topic=$1 message=${2:-Wrong number of arguments.}
+    # An unrecognized flag may carry a note or description after '='.
+    case $message in
+        'Unknown option: '*|'Unexpected argument: -'*) message=${message%%=*} ;;
+    esac
     # Keep even a pasted multiline argument to one diagnostic line.
     if (( ${#message} > 160 )); then message="${message:0:157}..."; fi
     printf '[E_ARGS] %s\n' "${message//[[:cntrl:]]/?}" >&2
@@ -1138,10 +1149,13 @@ cmd_close() {
             shift 2 ;;
         --note=*) note=${1#*=}; shift ;;
         -*) print_argument_error close "Unknown option: $1"; return 1 ;;
-        *) print_argument_error close "Unexpected argument: $1"; return 1 ;;
+        *) print_argument_error close 'Unexpected argument. Use --note for closing text.'; return 1 ;;
     esac
     if [[ $# -ne 0 ]]; then
-        print_argument_error close "Unexpected argument: $1"
+        case $1 in
+            --note|--note=*) print_argument_error close 'Duplicate --note. Specify it only once.' ;;
+            *) print_argument_error close 'Unexpected argument after --note. Quote the text or use --note - for stdin.' ;;
+        esac
         return 1
     fi
     # Do not hold the writer lock while waiting for input.
@@ -2347,7 +2361,7 @@ EOF
 Remove a blocking dependency. A missing relationship is a successful no-op.
 
 Example:
-  $cmd undep task-id blocker-id
+  $cmd undep abc123 def456
 EOF
             ;;
         list)

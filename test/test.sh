@@ -446,6 +446,9 @@ test_subcommand_help_does_not_need_ticket_store() {
     assert_contains "Usage: tk ready"
     assert_not_contains "create [title] [options]"
 
+    check_cli "$dir" 0 "$TK" help undep
+    assert_contains 'tk undep abc123 def456'
+
     run_in_dir "$dir" "$TK" help dep-tree
     assert_status 1
     assert_contains "Unknown help topic: dep-tree"
@@ -799,6 +802,25 @@ test_commands_reject_unexpected_arguments() {
     rm -rf "$dir"
 }
 
+test_unreadable_lock_is_not_contention() {
+    local dir lock
+    dir=$(new_workspace)
+    write_ticket_file "$dir" task01 open Task
+    lock="$dir/.tickets/.lock"
+    printf '%s\n' '99999999:stale process' > "$lock"
+    cp -R "$dir/.tickets" "$dir/before"
+    chmod 000 "$lock"
+    check_cli "$dir" 1 "$TK" close task01
+    assert_contains '[E_LOCK]'
+    assert_contains 'cannot read'
+    assert_contains 'permissions'
+    assert_not_contains '[E_BUSY]'
+    [[ -f $lock && ! -r $lock ]] || fail 'unreadable lock displaced or made readable'
+    chmod 600 "$lock"
+    diff -r "$dir/before" "$dir/.tickets" || fail 'unreadable lock did not fail closed'
+    rm -rf "$dir"
+}
+
 test_writer_lock_waits_and_recovers() {
     local dir id holder
     dir=$(new_workspace)
@@ -843,9 +865,13 @@ test_writer_lock_waits_and_recovers() {
 
     printf '%s\n' '99999999:stale process' > "$dir/.tickets/.lock"
     mkdir "$dir/.tickets/.lock.reaper"
-    run_in_dir "$dir" "$TK" status "$id" open
-    assert_status 1
-    assert_contains "ticket store is busy"
+    cp -R "$dir/.tickets" "$dir/before"
+    check_cli "$dir" 1 "$TK" close "$id"
+    assert_contains '[E_LOCK]'
+    assert_contains '.lock.reaper'
+    assert_contains 'stop all writers'
+    assert_not_contains '[E_BUSY]'
+    diff -r "$dir/before" "$dir/.tickets" || fail 'blocked recovery changed the store or locks'
     rmdir "$dir/.tickets/.lock.reaper"
     run_in_dir "$dir" "$TK" status "$id" open
     assert_status 0
@@ -1502,12 +1528,21 @@ test_close_note_failures_are_atomic() {
     assert_status 1
     run_in_dir "$dir" "$TK" close task01 --unknown
     assert_status 1
-    run_in_dir "$dir" "$TK" close task01 --note text --note=again
-    assert_status 1
-    run_in_dir "$dir" "$TK" close task01 --note=first --note second
-    assert_status 1
-    run_in_dir "$dir" "$TK" close task01 --note text extra
-    assert_status 1
+    check_cli "$dir" 1 "$TK" close task01 --note first --note=fixture-marker
+    assert_contains '[E_ARGS] Duplicate --note'
+    assert_not_contains 'fixture-marker'
+    check_cli "$dir" 1 "$TK" close task01 --note=fixture-marker --note second
+    assert_contains '[E_ARGS] Duplicate --note'
+    assert_not_contains 'fixture-marker'
+    check_cli "$dir" 1 "$TK" close task01 --note text fixture-marker
+    assert_contains 'Unexpected argument'
+    assert_not_contains 'fixture-marker'
+    check_cli "$dir" 1 "$TK" close task01 --notes=fixture-marker
+    assert_contains 'Unknown option: --notes'
+    assert_not_contains 'fixture-marker'
+    check_cli "$dir" 1 "$TK" update task01 --descripton=fixture-marker
+    assert_contains 'Unknown option: --descripton'
+    assert_not_contains 'fixture-marker'
     run_in_dir "$dir" "$TK" close task01 --note $'invalid\r\ntext'
     assert_status 1
     assert_contains 'CRLF'
@@ -2439,6 +2474,7 @@ main() {
     run_test test_list_and_closed_option_parsing
     run_test test_closed_filters_before_applying_limit
     run_test test_commands_reject_unexpected_arguments
+    run_test test_unreadable_lock_is_not_contention
     run_test test_writer_lock_waits_and_recovers
     run_test test_lock_publication_is_atomic
     run_test test_legacy_lock_compatibility
