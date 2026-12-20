@@ -31,11 +31,12 @@ Commands:
     -d, --description      Description text, or '-' to read from stdin
     -p, --priority         Priority 0-4, 0=highest [default: 2]
     --draft                Create a draft instead of an open ticket
+    --start                Create in progress (incompatible with --draft)
     --parent               Parent ticket ID
     --                     End options (for titles starting with '-')
   update <id> [options]    Replace title, description, priority, or parent; keep status and notes
   start <id>               Set status to in_progress
-  close <id>               Set status to closed
+  close <id> [--note text] Close and optionally append a note atomically
   reopen <id>              Set status to open
   status <id> <status>     Update status (draft|open|in_progress|closed)
   dep <id> <dep-id>        Add dependency (id depends on dep-id)
@@ -81,6 +82,20 @@ Record progress, decisions, validation, and follow-up context here.
 Backticks, quotes, and $VARIABLES stay literal with the quoted EOF marker.
 EOF
 ```
+
+### Starting and closing in one write
+
+Use `tk create --start` to create a ticket directly in `in_progress`. It prints only the ID and cannot be combined with `--draft`. Use `tk close <id> --note <text>` to append a timestamped note and close the ticket in a single atomic replacement. Neither operation exposes an intermediate state.
+
+```bash
+id=$(tk create "Write tests" --start)
+# After doing the work:
+tk close "$id" --note "Tests passed"
+```
+
+For multiline text use `tk close abc123 --note - < results.txt`. Input is read before locking. Use `tk close abc123 --note="- verified"` for a literal leading dash. Provide one nonblank note.
+
+Plain `tk close <id>` still succeeds if already closed. **`close --note` fails on an already closed ticket** without adding a note, even on an identical retry. Check `tk show <id>` if the outcome was uncertain. Use `tk add-note <id>` to append to a closed ticket, or `tk reopen <id>` to resume work and later close with another note.
 
 ### Chaining commands and switching projects
 

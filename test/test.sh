@@ -367,6 +367,13 @@ test_subcommand_help_does_not_need_ticket_store() {
     assert_status 0
     assert_contains "Usage: tk create [title] [options]"
     assert_contains "--priority <0-4>"
+    assert_contains '--start'
+    assert_not_contains "closed [--limit N]"
+
+    run_in_dir "$dir" "$TK" help close
+    assert_status 0
+    assert_contains '--note -'
+    assert_contains 'already closed'
     assert_not_contains "closed [--limit N]"
 
     run_in_dir "$dir" "$TK" help create
@@ -1251,6 +1258,160 @@ test_draft_remains_unfinished_after_prune() {
     rm -rf "$dir"
 }
 
+test_create_started() {
+    local dir id
+    dir=$(new_workspace)
+    run_in_dir "$dir" "$TK" create --start --draft invalid
+    assert_status 1
+    assert_contains 'cannot be combined'
+    run_in_dir "$dir" "$TK" create --draft invalid --start
+    assert_status 1
+    assert_contains 'cannot be combined'
+    [[ ! -e $dir/.tickets ]] || fail 'invalid create initialized the store'
+
+    write_ticket_file "$dir" root01 open Root
+    # A two-step implementation cannot pass this pre-publication check.
+    cat > "$dir/probe" <<'EOF'
+mv() {
+    [[ ! -e $2 ]] && grep -qx 'status: in_progress' "$1" || return 1
+    command mv "$@"
+}
+EOF
+    run_in_dir "$dir" env BASH_ENV="$dir/probe" "$TK" create --start -p 1 --parent root -d Details -- '- started'
+    assert_status 0
+    id=$LAST_OUTPUT
+    [[ $id =~ ^[a-z0-9]{6}$ ]] || fail 'create --start did not print only the ID'
+    run_in_dir "$dir" "$TK" show "$id"
+    assert_status 0
+    assert_contains 'status: in_progress'
+    assert_contains 'parent: root01'
+    assert_contains 'priority: 1'
+    assert_contains '# - started'
+    assert_contains Details
+    rm -rf "$dir"
+}
+
+test_close_with_note() {
+    local dir file text
+    dir=$(new_workspace)
+    write_ticket_file "$dir" task01 in_progress Task
+    file="$dir/.tickets/task01.md"
+    chmod 640 "$file"
+    run_in_dir "$dir" "$TK" add-note task01 previous
+    assert_status 0
+    # Observe the public file and its replacement at the only rename.
+    cat > "$dir/probe" <<'EOF'
+cat() {
+    [[ ! -e .tickets/.lock ]] || return 1
+    command cat "$@"
+}
+ln() {
+    [[ ! -e linked ]] || return 1
+    : > linked
+    command ln "$@"
+}
+mv() {
+    [[ -s .tickets/.lock && ! -e renamed ]] || return 1
+    grep -qx 'status: in_progress' "$2" && ! grep -qx 'last line' "$2" || return 1
+    grep -qx 'status: closed' "$1" && grep -qx 'last line' "$1" || return 1
+    : > renamed
+    command mv "$@"
+}
+EOF
+    text=$'first line: $var \\path\n\nlast line'
+    run_in_dir "$dir" env BASH_ENV="$dir/probe" "$TK" close ask --note - <<< "$text"
+    assert_status 0
+    assert_contains 'Updated task01 -> closed'
+    [[ -f $dir/renamed && -f $dir/linked ]] || fail 'expected a single locked publication'
+    [[ $(file_mode "$file") == 640 ]] || fail 'close --note changed permissions'
+    [[ $(grep -c '^## Notes' "$file") == 1 ]] || fail 'duplicated notes heading'
+    [[ $(<"$file") == *previous*"$text" ]] || fail 'changed previous or multiline note'
+
+    cp "$file" "$dir/closed"
+    for text in "$text" conflicting; do
+        run_in_dir "$dir" "$TK" close task01 --note "$text"
+        assert_status 1
+        assert_contains 'already closed'
+        assert_contains 'note not added'
+        assert_contains 'tk show task01'
+        assert_contains 'tk add-note task01'
+    done
+    run_in_dir "$dir" "$TK" close task01
+    assert_status 0
+    assert_contains 'already closed'
+    cmp -s "$file" "$dir/closed" || fail 'retry changed a closed ticket'
+    run_in_dir "$dir" "$TK" reopen task01
+    assert_status 0
+    run_in_dir "$dir" "$TK" close task01 --note='- fixed again'
+    assert_status 0
+    grep -Fxq -- '- fixed again' "$file" || fail 'leading dash was not preserved'
+    rm -rf "$dir"
+}
+
+test_close_note_failures_are_atomic() {
+    local dir
+    dir=$(new_workspace)
+    write_ticket_file "$dir" task01 open Task
+    cp -R "$dir/.tickets" "$dir/before"
+    run_in_dir "$dir" "$TK" close task01 --note
+    assert_status 1
+    run_in_dir "$dir" "$TK" close task01 --note ''
+    assert_status 1
+    run_in_dir "$dir" "$TK" close task01 --note=
+    assert_status 1
+    run_in_dir "$dir" "$TK" close task01 --note - </dev/null
+    assert_status 1
+    run_in_dir "$dir" "$TK" close task01 --note '   '
+    assert_status 1
+    run_in_dir "$dir" "$TK" close task01 --note --bad-flag
+    assert_status 1
+    run_in_dir "$dir" "$TK" close task01 --unknown
+    assert_status 1
+    run_in_dir "$dir" "$TK" close task01 --note text --note=again
+    assert_status 1
+    run_in_dir "$dir" "$TK" close task01 --note=first --note second
+    assert_status 1
+    run_in_dir "$dir" "$TK" close task01 --note text extra
+    assert_status 1
+    run_in_dir "$dir" "$TK" close task01 --note $'invalid\r\ntext'
+    assert_status 1
+    assert_contains 'CRLF'
+    diff -r "$dir/before" "$dir/.tickets" || fail 'invalid note changed the store'
+
+    # Fail after the change was staged, but before the rename can publish it.
+    cat > "$dir/probe" <<'EOF'
+mv() {
+    grep -qx 'status: closed' "$1" && grep -qx staged "$1" && echo 'refusing publication' >&2
+    return 1
+}
+EOF
+    run_in_dir "$dir" env BASH_ENV="$dir/probe" "$TK" close task01 --note staged
+    assert_status 1
+    assert_contains 'refusing publication'
+    diff -r "$dir/before" "$dir/.tickets" || fail 'failed rename changed the store'
+    rm -rf "$dir"
+}
+
+test_competing_close_notes() {
+    local dir p1 p2 s1=0 s2=0 winner loser
+    dir=$(new_workspace)
+    write_ticket_file "$dir" task01 open Task
+    (cd "$dir" && TZ=UTC0 "$TK" close task --note one >one.log 2>&1) & p1=$!
+    (cd "$dir" && TZ=EST5 "$TK" close task --note two >two.log 2>&1) & p2=$!
+    wait "$p1" || s1=$?
+    wait "$p2" || s2=$?
+    case $s1:$s2 in
+        0:1) winner=one; loser=two ;;
+        1:0) winner=two; loser=one ;;
+        *) fail "expected exactly one closer to succeed, got $s1:$s2" ;;
+    esac
+    grep -q 'already closed; note not added' "$dir/$loser.log" || fail 'unexpected losing close error'
+    grep -qx 'status: closed' "$dir/.tickets/task01.md" || fail 'ticket not closed'
+    [[ $(grep -Fxc "$winner" "$dir/.tickets/task01.md") == 1 ]] || fail 'winning note not recorded exactly once'
+    ! grep -qx "$loser" "$dir/.tickets/task01.md" || fail 'losing note was published'
+    rm -rf "$dir"
+}
+
 test_status_updates_are_true_noops() {
     local dir id file before after
     dir=$(new_workspace)
@@ -2074,6 +2235,10 @@ main() {
     run_test test_draft_creation_and_transitions
     run_test test_draft_queue_filters_and_dependencies
     run_test test_draft_remains_unfinished_after_prune
+    run_test test_create_started
+    run_test test_close_with_note
+    run_test test_close_note_failures_are_atomic
+    run_test test_competing_close_notes
     run_test test_status_updates_are_true_noops
     run_test test_dep_and_undep_flow
     run_test test_undep_repairs_dangling_dependency

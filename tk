@@ -560,12 +560,30 @@ dependency_reaches() {
     return 1
 }
 
-# Update a YAML field through an atomic, permission-preserving replacement.
+# Append to a private rewrite, never to the published ticket.
+append_note() {
+    local tmp=$1 note=$2 timestamp
+    timestamp=$(_iso_date) || return 1
+    grep -q '^## Notes' "$tmp" || {
+        [[ $? -eq 1 ]] || return 1
+        printf '\n## Notes\n' >> "$tmp" || return 1
+    }
+    printf '\n**%s**\n\n%s\n' "$timestamp" "$note" >> "$tmp"
+}
+
+publish_rewrite() {
+    local file=$1 tmp=$2 id=${1##*/}
+    validate_ticket_file "$tmp" "${id%.md}" || return 1
+    preserve_ticket_mode "$file" "$tmp" || return 1
+    mv "$tmp" "$file"
+}
+
+# Stage an optional closing note with the field change before publication.
 update_yaml_field() {
     local file="$1"
     local field="$2"
     local value="$3"
-    local tmp
+    local tmp note=${4:-}
     new_store_temp || return 1
     tmp="$STORE_LAST_TEMP"
 
@@ -590,10 +608,8 @@ update_yaml_field() {
     ' "$file" > "$tmp"; then
         return 1
     fi
-    local full_id=${file##*/}
-    validate_ticket_file "$tmp" "${full_id%.md}" || return 1
-    preserve_ticket_mode "$file" "$tmp"
-    mv "$tmp" "$file"
+    if [[ -n $note ]]; then append_note "$tmp" "$note" || return 1; fi
+    publish_rewrite "$file" "$tmp"
 }
 
 ticket_references() {
@@ -670,7 +686,7 @@ print_usage() {
         create)   echo "Usage: $cmd create [title] [options]" ;;
         update)   echo "Usage: $cmd update <id> [options]" ;;
         start)    echo "Usage: $cmd start <id>" ;;
-        close)    echo "Usage: $cmd close <id>" ;;
+        close)    echo "Usage: $cmd close <id> [--note <text>]" ;;
         reopen)   echo "Usage: $cmd reopen <id>" ;;
         status)   echo "Usage: $cmd status <id> <status>" ;;
         dep)      echo "Usage: $cmd dep <id> <dependency-id>" ;;
@@ -783,8 +799,12 @@ cmd_create() {
                 priority="$2"
                 shift 2
                 ;;
-            --draft)
-                status=draft
+            --draft|--start)
+                if [[ $1 == --start && $status == draft || $1 == --draft && $status == in_progress ]]; then
+                    print_argument_error create 'Error: --start and --draft cannot be combined'
+                    return 1
+                fi
+                if [[ $1 == --start ]]; then status=in_progress; else status=draft; fi
                 shift
                 ;;
             --parent)
@@ -993,9 +1013,7 @@ cmd_update() {
     new_store_temp || return 1
     tmp=$STORE_LAST_TEMP
     rewrite_ticket "$title" "$priority" "$set_parent" "$parent" "$set_description" "$description" < "$file" > "$tmp"
-    validate_ticket_file "$tmp" "$id" || return 1
-    preserve_ticket_mode "$file" "$tmp"
-    mv "$tmp" "$file"
+    publish_rewrite "$file" "$tmp" || return 1
     printf 'Updated %s\n' "$id"
 }
 
@@ -1025,6 +1043,11 @@ cmd_status() {
     local status="$2"
 
     validate_status "$status" || return 1
+    set_ticket_status "$id" "$status"
+}
+
+set_ticket_status() {
+    local id=$1 status=$2 note=${3:-}
     acquire_store_lock || return 1
     validate_store strict || return 1
 
@@ -1032,6 +1055,10 @@ cmd_status() {
     file=$(ticket_path "$id") || return 1
     resolved_id=${file##*/}; resolved_id=${resolved_id%.md}
     if [[ ${STORE_STATUS[$resolved_id]} == "$status" ]]; then
+        if [[ -n $note ]]; then
+            echo "Error: ticket $resolved_id is already closed; note not added. Check 'tk show $resolved_id' or use 'tk add-note $resolved_id'." >&2
+            return 1
+        fi
         # Validation trims spaces. Check the original value before skipping
         # the rewrite so an explicit status change still fixes trailing spaces.
         current_status=$(yaml_field "$file" status) || return 1
@@ -1041,8 +1068,8 @@ cmd_status() {
         fi
     fi
 
-    update_yaml_field "$file" "status" "$status"
-    echo "Updated $resolved_id -> $status"
+    update_yaml_field "$file" status "$status" "$note" || return 1
+    echo "Updated $resolved_id -> $status${note:+ (note added)}"
 }
 
 cmd_start() {
@@ -1058,7 +1085,7 @@ cmd_start() {
 }
 
 cmd_close() {
-    if [[ $# -ne 1 ]]; then
+    if [[ $# -eq 0 ]]; then
         print_usage close >&2
         return 1
     fi
@@ -1066,7 +1093,33 @@ cmd_close() {
         print_argument_error close "Unknown option: $1"
         return 1
     fi
-    cmd_status "$1" "closed"
+    local id=$1 note from_stdin=0
+    shift
+    if [[ $# -eq 0 ]]; then
+        set_ticket_status "$id" closed
+        return
+    fi
+    case "$1" in
+        --note)
+            require_option_value "$1" "${2:-}" || { print_usage close >&2; return 1; }
+            note=$2
+            [[ $note == - ]] && from_stdin=1
+            shift 2 ;;
+        --note=*) note=${1#*=}; shift ;;
+        -*) print_argument_error close "Unknown option: $1"; return 1 ;;
+        *) print_argument_error close "Unexpected argument: $1"; return 1 ;;
+    esac
+    if [[ $# -ne 0 ]]; then
+        print_argument_error close "Unexpected argument: $1"
+        return 1
+    fi
+    # Do not hold the writer lock while waiting for input.
+    if (( from_stdin )); then note=$(cat) || return 1; fi
+    if [[ $note != *[![:space:]]* ]]; then
+        print_argument_error close 'Error: --note requires nonblank text'
+        return 1
+    fi
+    set_ticket_status "$id" closed "$note"
 }
 
 cmd_reopen() {
@@ -2032,22 +2085,13 @@ cmd_add_note() {
     acquire_store_lock || return 1
     validate_store strict || return 1
 
-    local file tmp timestamp
+    local file
     file=$(ticket_path "$id") || return 1
-    timestamp=$(_iso_date)
     prepare_rewrite_temp "$file" || return 1
-    tmp="$STORE_LAST_TEMP"
-
-    if ! grep -q '^## Notes' "$tmp"; then
-        printf '\n## Notes\n' >> "$tmp"
-    fi
-    printf '\n**%s**\n\n%s\n' "$timestamp" "$note" >> "$tmp"
-    local full_id=${file##*/}
-    validate_ticket_file "$tmp" "${full_id%.md}" || return 1
-    preserve_ticket_mode "$file" "$tmp"
-    mv "$tmp" "$file"
-
-    echo "Note added to ${full_id%.md}"
+    append_note "$STORE_LAST_TEMP" "$note" || return 1
+    publish_rewrite "$file" "$STORE_LAST_TEMP" || return 1
+    id=${file##*/}
+    echo "Note added to ${id%.md}"
 }
 
 cmd_help() {
@@ -2092,10 +2136,11 @@ Commands:
     -d, --description      Description text, or '-' to read from stdin
     -p, --priority         Priority 0-4, 0=highest [default: 2]
     --draft                Create a draft instead of an open ticket
+    --start                Create in progress (incompatible with --draft)
     --parent               Parent ticket ID
   update <id> [options]    Replace title, description, priority, or parent; keep status and notes
   start <id>               Set status to in_progress
-  close <id>               Set status to closed
+  close <id> [--note text] Close and optionally append a note atomically
   reopen <id>              Set status to open
   status <id> <status>     Update status (${VALID_STATUSES// /|})
   dep <id> <dep-id>        Add dependency (id depends on dep-id)
@@ -2122,6 +2167,10 @@ Examples:
 
 Writes require filesystem hard links in the ticket store. When mixing with
 older writers, use the same timezone; they compare local start times exactly.
+
+For a single atomic change:
+  $cmd create "Write tests" --start
+  $cmd close abc123 --note "Tests passed"
 
 Chain with && to stop on failure. Each command locks separately; there is no rollback.
   id=\$($cmd create "Write tests") && $cmd start "\$id"
@@ -2158,11 +2207,13 @@ Options:
                              Use --description=<text> when text starts with '-'
   -p, --priority <0-4>      Priority, 0=highest [default: 2]
   --draft                   Create a draft for work that still needs clarification
+  --start                   Create directly in_progress; cannot combine with --draft
   --parent <id>             Parent ticket ID
   --                        End options (for titles starting with '-')
 
 Examples:
   $cmd create "Ship release notes"
+  $cmd create "Implement release checks" --start
   $cmd create "Clarify release scope" --draft --parent abc123 -p 1
   $cmd create -- "- follow-up"
 EOF
@@ -2188,12 +2239,28 @@ Example:
   $cmd update abc123 -t "Draft final release notes" -p 1
 EOF
             ;;
-        start|close|reopen)
+        close)
+            print_usage close
+            cat << EOF
+
+Close a ticket by full or unambiguous partial ID. Plain close is a successful
+no-op if already closed. With --note, append a timestamped note and close in
+one atomic change. Use --note - for stdin or --note=<text> for a leading dash.
+If already closed, --note fails without adding anything. Check '$cmd show <id>'
+before retrying, or use '$cmd add-note <id>' to append to a closed ticket.
+
+Examples:
+  $cmd close abc123
+  $cmd close abc123 --note "Validated the fix"
+  printf '%s\n' "Checks passed" | $cmd close abc123 --note -
+  $cmd close abc123 --note="- follow-up filed"
+EOF
+            ;;
+        start|reopen)
             print_usage "$topic"
             local target_status
             case "$topic" in
                 start) target_status="in_progress" ;;
-                close) target_status="closed" ;;
                 reopen) target_status="open" ;;
             esac
             cat << EOF
