@@ -11,6 +11,8 @@
 - `list --status X` and `closed --limit N` space-separated option values are now accepted
 
 ### Changed
+- `prune` now reports closed-ticket counts in one line. Choose `--verbose` before cleanup for the old per-ticket output, or `--json` for integer `pruned` and `retained` counts. All modes still delete across the entire store.
+- `help` now gives a compact workflow guide. Common errors include stable diagnostic codes and recovery guidance on stderr; repeated or conflicting write options are rejected.
 - Bash 4 or newer is now required explicitly; startup fails with a clear diagnostic on older Bash versions
 - `dep` now rejects direct and transitive dependency cycles
 

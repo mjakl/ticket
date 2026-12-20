@@ -55,7 +55,8 @@ init_tickets_dir() {
         fi
         # For read commands, verify the directory exists
         if [[ $is_write_cmd -eq 0 ]] && [[ ! -d "$TICKETS_DIR" ]]; then
-            echo "Error: tickets directory '$TICKETS_DIR' does not exist" >&2
+            printf "[E_STORE] Error: tickets directory '%.120s' does not exist.\n" "${TICKETS_DIR//[[:cntrl:]]/?}" >&2
+            echo "Check the working directory and point TICKETS_DIR at the intended existing store." >&2
             return 1
         fi
         return 0
@@ -73,8 +74,8 @@ init_tickets_dir() {
         return 0
     fi
 
-    echo "Error: no .tickets directory found (searched parent directories)" >&2
-    echo "Run 'tk init' or 'tk create' to initialize, or set TICKETS_DIR env var" >&2
+    echo "[E_STORE] Error: no .tickets directory found (searched parent directories)." >&2
+    echo "Check the working directory or set TICKETS_DIR to the absolute path of the intended store." >&2
     return 1
 }
 
@@ -185,7 +186,7 @@ acquire_store_lock() {
     ensure_dir || return 1
     STORE_LOCK_PATH="$TICKETS_DIR/.lock"
     STORE_LOCK_TOKEN=$(process_identity "$$") || {
-        echo "Error: could not determine lock owner" >&2
+        echo "[E_LOCK] Error: could not determine lock owner" >&2
         return 1
     }
 
@@ -199,7 +200,7 @@ acquire_store_lock() {
     trap 'exit 143' TERM
     if ! printf '%s\n' "$STORE_LOCK_TOKEN" > "$STORE_LOCK_STAGE/.lock" ||
        ! chmod 644 "$STORE_LOCK_STAGE/.lock"; then
-        echo "Error: could not initialize ticket-store lock" >&2
+        echo "[E_LOCK] Error: could not initialize ticket-store lock" >&2
         return 1
     fi
 
@@ -207,13 +208,13 @@ acquire_store_lock() {
     for ((attempt = 0; attempt <= retries + 1; attempt++)); do
         if [[ -L $STORE_LOCK_PATH || -d $STORE_LOCK_PATH || -p $STORE_LOCK_PATH ||
               -S $STORE_LOCK_PATH || -b $STORE_LOCK_PATH || -c $STORE_LOCK_PATH ]]; then
-            echo "Error: invalid ticket-store lock" >&2
+            echo "[E_LOCK] Error: invalid ticket-store lock; stop all writers before inspecting .lock" >&2
             return 1
         fi
         if [[ ! -e $STORE_LOCK_PATH ]]; then
             if ln "$STORE_LOCK_STAGE/.lock" "$TICKETS_DIR/" 2>/dev/null; then
                 if ! owns_store_lock; then
-                    echo "Error: lost ticket-store lock during initialization" >&2
+                    echo "[E_LOCK] Error: lost ticket-store lock during initialization" >&2
                     return 1
                 fi
                 STORE_LOCK_HELD=1
@@ -224,7 +225,7 @@ acquire_store_lock() {
             if [[ ! -e $STORE_LOCK_PATH && ! -L $STORE_LOCK_PATH ]]; then
                 (( link_failures += 1 ))
                 if (( link_failures >= 2 )); then
-                    echo "Error: cannot publish ticket-store lock; check permissions and hard link support" >&2
+                    echo "[E_LOCK] Error: cannot publish ticket-store lock; check permissions and hard link support" >&2
                     return 1
                 fi
                 continue
@@ -249,9 +250,9 @@ acquire_store_lock() {
     done
 
     if read_store_lock && [[ -z $STORE_LOCK_OWNER ]]; then
-        echo "Error: empty ticket-store lock '$STORE_LOCK_PATH'; a legacy writer may be initializing. Retry later. Remove it only after stopping all writers and verifying it is still empty." >&2
+        echo "[E_LOCK] Error: empty ticket-store lock '$STORE_LOCK_PATH'; a legacy writer may be initializing. Retry later. Remove it only after stopping all writers and verifying it is still empty." >&2
     else
-        echo "Error: ticket store is busy; retry the command" >&2
+        echo "[E_BUSY] Error: ticket store is busy; no tickets changed by this command. Wait briefly, then retry." >&2
     fi
     return 1
 }
@@ -326,9 +327,24 @@ load_ticket_files() {
 validate_id_fragment() {
     local id="$1"
     if [[ ! "$id" =~ ^[a-z0-9]{1,6}$ ]]; then
-        printf "Error: invalid ticket ID '%s'. Use 1-6 lowercase letters or digits\n" "$id" >&2
+        printf "[E_ARGS] Error: invalid ticket ID '%.40s'. Use 1-6 lowercase letters or digits.\n" "${id//[[:cntrl:]]/?}" >&2
         return 1
     fi
+}
+
+# Stop at one more than the display limit so the list never looks exhaustive when clipped.
+ID_SAMPLE_LIMIT=5
+print_ambiguous_id() {
+    local fragment=$1 kind=$2 candidate samples=''
+    shift 2
+    for candidate in "${@:1:ID_SAMPLE_LIMIT}"; do
+        # Read-only lookups can encounter arbitrary Markdown filenames.
+        [[ $candidate =~ ^[a-z0-9]{6}$ ]] || continue
+        samples+="${samples:+, }$candidate"
+    done
+    if (( $# > ID_SAMPLE_LIMIT )); then samples+=" (more matches)"; fi
+    printf "[E_AMBIGUOUS] Error: ambiguous ID '%s' matches multiple %s%s. Use a longer fragment or full ID.\n" \
+        "$fragment" "$kind" "${samples:+: $samples}" >&2
 }
 
 # Get a direct ticket file path (supports literal partial ID matching).
@@ -348,7 +364,7 @@ ticket_path() {
         return 0
     fi
 
-    local file candidate
+    local file candidate matched_file
     local -a matches=()
     # Writers already enumerated and validated the store under the lock.
     if (( ! STORE_LOCK_HELD )); then load_ticket_files || return 1; fi
@@ -357,17 +373,20 @@ ticket_path() {
         candidate=${file##*/}
         # Like basename, keep the suffix if it is the entire filename.
         [[ $candidate == .md ]] || candidate=${candidate%.md}
-        [[ "$candidate" == *"$id"* ]] && matches+=("$file")
-        [[ ${#matches[@]} -gt 1 ]] && break
+        if [[ $candidate == *"$id"* ]]; then
+            matched_file=$file
+            matches+=("$candidate")
+            (( ${#matches[@]} > ID_SAMPLE_LIMIT )) && break
+        fi
     done
 
     if [[ ${#matches[@]} -eq 1 ]]; then
-        printf '%s\n' "${matches[0]}"
+        printf '%s\n' "$matched_file"
     elif [[ ${#matches[@]} -gt 1 ]]; then
-        printf "Error: ambiguous ID '%s' matches multiple tickets\n" "$id" >&2
+        print_ambiguous_id "$id" tickets "${matches[@]}"
         return 1
     else
-        printf "Error: ticket '%s' not found\n" "$id" >&2
+        printf "[E_NOT_FOUND] Error: ticket '%s' not found. Check TICKETS_DIR and use 'tk ls' to find the ID.\n" "$id" >&2
         return 1
     fi
 }
@@ -480,7 +499,7 @@ parse_tickets() {
                 w = edge[v, pos[v]]
                 if (!(w in degree)) missing(v, "dependency", w)
                 if (state[w] == "active") {
-                    printf "Error: dependency cycle involving \047%s\047 and \047%s\047\n", substr(v, 2), substr(w, 2) > "/dev/stderr"
+                    printf "[E_CYCLE] Error: dependency cycle involving \047%s\047 and \047%s\047. Review links with tk dep tree; see tk help undep.\n", substr(v, 2), substr(w, 2) > "/dev/stderr"
                     exit 1
                 }
                 if (state[w] != "done") stack[++depth] = w
@@ -646,37 +665,26 @@ format_references() {
 }
 
 require_option_value() {
-    local option="$1"
-    local value="${2:-}"
-
-    if [[ -z "$value" ]]; then
-        echo "Error: $option requires a value" >&2
+    local topic=$1 option=$2 value=${3:-}
+    if [[ -z $value || $value == -?* ]]; then
+        print_argument_error "$topic" "Error: $option requires a value"
         return 1
     fi
-
-    case "$value" in
-        -) ;;
-        -*)
-            echo "Error: $option requires a value" >&2
-            return 1
-            ;;
-    esac
 }
 
 validate_priority() {
-    local priority="$1"
-    [[ "$priority" =~ ^[0-4]$ ]] && return 0
+    local topic=$1 priority=$2
+    [[ $priority =~ ^[0-4]$ ]] && return 0
 
-    echo "Error: invalid priority '$priority'. Must be an integer from 0 to 4" >&2
+    print_argument_error "$topic" "Error: invalid priority '$priority'. Must be an integer from 0 to 4"
     return 1
 }
 
-validate_positive_int() {
-    local option="$1"
-    local value="$2"
-    [[ "$value" =~ ^[1-9][0-9]*$ ]] && return 0
+validate_limit() {
+    local value=$1
+    [[ $value =~ ^[1-9][0-9]*$ ]] && return 0
 
-    echo "Error: invalid $option '$value'. Must be a positive integer" >&2
+    print_argument_error closed "Error: invalid --limit '$value'. Must be a positive integer"
     return 1
 }
 
@@ -702,7 +710,7 @@ print_usage() {
         blocked)  echo "Usage: $cmd blocked" ;;
         done)     echo "Usage: $cmd done" ;;
         closed)   echo "Usage: $cmd closed [--limit <number>]" ;;
-        prune)    echo "Usage: $cmd prune" ;;
+        prune)    echo "Usage: $cmd prune [--verbose | --json]" ;;
         delete)   echo "Usage: $cmd delete <id>" ;;
         show)     echo "Usage: $cmd show <id>" ;;
         add-note) echo "Usage: $cmd add-note <id> [note text]" ;;
@@ -712,10 +720,16 @@ print_usage() {
 }
 
 print_argument_error() {
-    local topic="$1"
-    local message="$2"
-    echo "$message" >&2
+    local topic=$1 message=${2:-Wrong number of arguments.}
+    # Keep even a pasted multiline argument to one diagnostic line.
+    if (( ${#message} > 160 )); then message="${message:0:157}..."; fi
+    printf '[E_ARGS] %s\n' "${message//[[:cntrl:]]/?}" >&2
     print_usage "$topic" >&2
+    if [[ $topic == help ]]; then
+        echo "See 'tk help' for commands." >&2
+    else
+        printf "See 'tk help %s' for details.\n" "${topic/dep-tree/dep tree}" >&2
+    fi
 }
 
 cmd_init() {
@@ -724,6 +738,7 @@ cmd_init() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --tracked)
+                if (( tracked )); then print_argument_error init 'Specify --tracked only once'; return 1; fi
                 tracked=1
                 shift
                 ;;
@@ -774,32 +789,32 @@ cmd_init() {
 
 cmd_create() {
     local title="" description=""
-    local priority=2 parent="" status=open
-    local title_set=0
+    local priority='' parent="" status=open
+    local title_set=0 description_set=0
 
     # Parse and validate all arguments before creating the ticket store.
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            -d=*|--description=*)
-                description="${1#*=}"
-                if [[ -z "$description" ]]; then
-                    echo "Error: ${1%%=*} requires a value" >&2
-                    print_usage create >&2
-                    return 1
-                fi
-                shift
-                ;;
-            -d|--description)
-                require_option_value "$1" "${2:-}" || { print_usage create >&2; return 1; }
-                if [[ "$2" == "-" ]]; then
-                    description=$(cat)
+            -d|--description|-d=*|--description=*)
+                if (( description_set )); then print_argument_error create 'Specify description only once'; return 1; fi
+                description_set=1
+                if [[ $1 == *=* ]]; then
+                    description=${1#*=}
+                    if [[ -z $description ]]; then
+                        print_argument_error create "Error: ${1%%=*} requires a value"
+                        return 1
+                    fi
+                    shift
                 else
-                    description="$2"
+                    require_option_value create "$1" "${2:-}" || return 1
+                    description=$2
+                    if [[ $description == - ]]; then description=$(cat); fi
+                    shift 2
                 fi
-                shift 2
                 ;;
             -p|--priority)
-                require_option_value "$1" "${2:-}" || { print_usage create >&2; return 1; }
+                if [[ -n $priority ]]; then print_argument_error create 'Specify priority only once'; return 1; fi
+                require_option_value create "$1" "${2:-}" || return 1
                 priority="$2"
                 shift 2
                 ;;
@@ -808,11 +823,13 @@ cmd_create() {
                     print_argument_error create 'Error: --start and --draft cannot be combined'
                     return 1
                 fi
+                if [[ $status != open ]]; then print_argument_error create "Specify $1 only once"; return 1; fi
                 if [[ $1 == --start ]]; then status=in_progress; else status=draft; fi
                 shift
                 ;;
             --parent)
-                require_option_value "$1" "${2:-}" || { print_usage create >&2; return 1; }
+                if [[ -n $parent ]]; then print_argument_error create 'Specify --parent only once'; return 1; fi
+                require_option_value create "$1" "${2:-}" || return 1
                 parent="$2"
                 shift 2
                 ;;
@@ -842,10 +859,12 @@ cmd_create() {
         esac
     done
 
-    validate_priority "$priority" || { print_usage create >&2; return 1; }
+    priority=${priority:-2}
+    validate_priority create "$priority" || return 1
 
     if [[ -n "$parent" && ! -d "$TICKETS_DIR" ]]; then
-        echo "Error: ticket '$parent' not found" >&2
+        printf "[E_STORE] Error: ticket '%.40s' not found: no ticket store. Check the working directory or TICKETS_DIR.\n" \
+            "${parent//[[:cntrl:]]/?}" >&2
         return 1
     fi
     acquire_store_lock || return 1
@@ -949,7 +968,7 @@ rewrite_ticket() {
 }
 
 cmd_update() {
-    if [[ $# -eq 0 ]]; then print_usage update >&2; return 1; fi
+    if [[ $# -eq 0 ]]; then print_argument_error update; return 1; fi
     if [[ "$1" == -* ]]; then print_argument_error update "Unknown option: $1"; return 1; fi
     if [[ $# -eq 1 ]]; then print_argument_error update 'Error: specify at least one update option'; return 1; fi
     local id="$1" title='' description='' priority='' parent='' set_description=0 set_parent=0
@@ -969,20 +988,29 @@ cmd_update() {
                     value=$(cat)
                 fi
                 shift ;;
-            --clear-parent) set_parent=1; parent=''; shift; continue ;;
+            --clear-parent) value='' ;;
             -*) print_argument_error update "Unknown option: $1"; return 1 ;;
             *) print_argument_error update "Unexpected argument: $1"; return 1 ;;
         esac
         case "$option" in
             -t|--title)
+                if [[ -n $title ]]; then print_argument_error update 'Specify title only once'; return 1; fi
                 if [[ "$value" != *[![:space:]]* || "$value" == *$'\n'* ]]; then
                     print_argument_error update 'Error: title must be a nonblank single line'
                     return 1
                 fi
                 title=$value ;;
-            -d|--description) set_description=1; description=$value ;;
-            -p|--priority) validate_priority "$value" || return 1; priority=$value ;;
-            --parent) require_option_value "$option" "$value" || return 1; set_parent=1; parent=$value ;;
+            -d|--description)
+                if (( set_description )); then print_argument_error update 'Specify description only once'; return 1; fi
+                set_description=1; description=$value ;;
+            -p|--priority)
+                if [[ -n $priority ]]; then print_argument_error update 'Specify priority only once'; return 1; fi
+                validate_priority update "$value" || return 1
+                priority=$value ;;
+            --parent|--clear-parent)
+                if (( set_parent )); then print_argument_error update 'Use --parent or --clear-parent only once'; return 1; fi
+                if [[ $option == --parent ]]; then require_option_value update "$option" "$value" || return 1; fi
+                set_parent=1; parent=$value ;;
         esac
         shift
     done
@@ -1000,14 +1028,14 @@ cmd_update() {
         parent_file=$(ticket_path "$parent") || return 1
         parent=${parent_file##*/}; parent=${parent%.md}
         if [[ "$id" == "$parent" ]]; then
-            echo 'Error: a ticket cannot parent itself' >&2
+            echo '[E_CYCLE] Error: a ticket cannot parent itself. Choose a different parent.' >&2
             return 1
         fi
         local -A visited=()
         ancestor=$parent
         while [[ -n "$ancestor" ]]; do
             if [[ "$ancestor" == "$id" || -n ${visited[$ancestor]:-} ]]; then
-                printf 'Error: parent link would form or join a cycle: %s -> %s\n' "$id" "$parent" >&2
+                printf "[E_CYCLE] Error: parent link would form or join a cycle: %s -> %s. Inspect 'tk tree' first.\n" "$id" "$parent" >&2
                 return 1
             fi
             visited[$ancestor]=1
@@ -1022,18 +1050,17 @@ cmd_update() {
 }
 
 validate_status() {
-    local status="$1"
+    local topic=$1 status=$2 valid
     for valid in $VALID_STATUSES; do
         [[ "$status" == "$valid" ]] && return 0
     done
-    echo "Error: invalid status '$status'. Must be one of: $VALID_STATUSES" >&2
+    print_argument_error "$topic" "Error: invalid status '$status'. Must be one of: $VALID_STATUSES"
     return 1
 }
 
 cmd_status() {
     if [[ $# -ne 2 ]]; then
-        print_usage status >&2
-        echo "Valid statuses: $VALID_STATUSES" >&2
+        print_argument_error status "Expected an ID and status. Valid statuses: $VALID_STATUSES"
         return 1
     fi
     if [[ "$1" == -* || "$2" == -* ]]; then
@@ -1046,7 +1073,7 @@ cmd_status() {
     local id="$1"
     local status="$2"
 
-    validate_status "$status" || return 1
+    validate_status status "$status" || return 1
     set_ticket_status "$id" "$status"
 }
 
@@ -1060,7 +1087,7 @@ set_ticket_status() {
     resolved_id=${file##*/}; resolved_id=${resolved_id%.md}
     if [[ ${STORE_STATUS[$resolved_id]} == "$status" ]]; then
         if [[ -n $note ]]; then
-            echo "Error: ticket $resolved_id is already closed; note not added. Check 'tk show $resolved_id' or use 'tk add-note $resolved_id'." >&2
+            echo "[E_CLOSED] Error: ticket $resolved_id is already closed; note not added. Check 'tk show $resolved_id' or use 'tk add-note $resolved_id'." >&2
             return 1
         fi
         # Validation trims spaces. Check the original value before skipping
@@ -1078,7 +1105,7 @@ set_ticket_status() {
 
 cmd_start() {
     if [[ $# -ne 1 ]]; then
-        print_usage start >&2
+        print_argument_error start
         return 1
     fi
     if [[ "$1" == -* ]]; then
@@ -1090,7 +1117,7 @@ cmd_start() {
 
 cmd_close() {
     if [[ $# -eq 0 ]]; then
-        print_usage close >&2
+        print_argument_error close
         return 1
     fi
     if [[ "$1" == -* ]]; then
@@ -1105,7 +1132,7 @@ cmd_close() {
     fi
     case "$1" in
         --note)
-            require_option_value "$1" "${2:-}" || { print_usage close >&2; return 1; }
+            require_option_value close "$1" "${2:-}" || return 1
             note=$2
             [[ $note == - ]] && from_stdin=1
             shift 2 ;;
@@ -1123,7 +1150,7 @@ cmd_close() {
         # is already forbidden in tickets, and reject both before locking.
         note=$(cat | LC_ALL=C tr '\000' '\015') || return 1
         if [[ $note == *$'\r'* ]]; then
-            echo 'Error: --note stdin cannot contain NUL bytes or carriage returns (CRLF)' >&2
+            print_argument_error close 'Error: --note stdin cannot contain NUL bytes or carriage returns (CRLF). Use LF text.'
             return 1
         fi
     fi
@@ -1136,7 +1163,7 @@ cmd_close() {
 
 cmd_reopen() {
     if [[ $# -ne 1 ]]; then
-        print_usage reopen >&2
+        print_argument_error reopen
         return 1
     fi
     if [[ "$1" == -* ]]; then
@@ -1293,8 +1320,7 @@ cmd_dep() {
     fi
 
     if [[ $# -ne 2 ]]; then
-        print_usage dep >&2
-        echo "       $(basename "$0") dep tree [--full] [id]" >&2
+        print_argument_error dep "Expected two IDs (A depends on B) or 'tk dep tree [--full] [id]'."
         return 1
     fi
     if [[ "$1" == -* || "$2" == -* ]]; then
@@ -1318,7 +1344,7 @@ cmd_dep() {
     dep_id=${dep_file##*/}; dep_id=${dep_id%.md}
     id=${file##*/}; id=${id%.md}
     if [[ $id == "$dep_id" ]]; then
-        echo "Error: a ticket cannot depend on itself" >&2
+        echo "[E_CYCLE] Error: a ticket cannot depend on itself. Choose a different blocker." >&2
         return 1
     fi
 
@@ -1328,7 +1354,7 @@ cmd_dep() {
         return 0
     fi
     if dependency_reaches "$dep_id" "$id"; then
-        printf "Error: dependency would create a cycle: %s -> %s\n" "$id" "$dep_id" >&2
+        printf "[E_CYCLE] Error: dependency would create a cycle: %s -> %s. Inspect 'tk dep tree %s'.\n" "$id" "$dep_id" "$dep_id" >&2
         return 1
     fi
 
@@ -1357,7 +1383,7 @@ cmd_queue() {
         esac
         if [[ -z "$value" ]]; then print_argument_error "$view" "Error: $option requires a value"; return 1; fi
         if [[ "$option" == --status ]]; then
-            validate_status "$value" || return 1
+            validate_status "$view" "$value" || return 1
             status_filter="${status_filter:+$status_filter }$value"
         else
             if [[ ${root_id+x} ]]; then print_argument_error "$view" 'Error: specify only one --parent'; return 1; fi
@@ -1597,21 +1623,19 @@ cmd_closed() {
             --limit=*)
                 limit="${1#--limit=}"
                 if [[ -z "$limit" ]]; then
-                    echo "Error: --limit requires a value" >&2
-                    print_usage closed >&2
+                    print_argument_error closed "Error: --limit requires a value"
                     return 1
                 fi
-                validate_positive_int "--limit" "$limit" || return 1
+                validate_limit "$limit" || return 1
                 shift
                 ;;
             --limit)
                 if [[ -z "${2:-}" || "${2:-}" == -* ]]; then
-                    echo "Error: --limit requires a value" >&2
-                    print_usage closed >&2
+                    print_argument_error closed "Error: --limit requires a value"
                     return 1
                 fi
                 limit="$2"
-                validate_positive_int "--limit" "$limit" || return 1
+                validate_limit "$limit" || return 1
                 shift 2
                 ;;
             -*)
@@ -1662,22 +1686,40 @@ cmd_closed() {
     ' "${files[@]}"
 }
 
+print_prune_summary() {
+    local mode=$1 pruned=$2 retained=$3
+    case "$mode" in
+        --json) printf '{"pruned":%d,"retained":%d}\n' "$pruned" "$retained" ;;
+        --verbose)
+            if (( ! pruned && ! retained )); then echo "No closed tickets to prune"; fi
+            if (( pruned )); then echo "Pruned $pruned ticket(s)"; fi
+            if (( retained )); then echo "Retained $retained closed ticket(s) still reachable from non-closed tickets"; fi
+            ;;
+        *) printf 'Pruned %d ticket(s). Retained %d closed ticket(s).\n' "$pruned" "$retained" ;;
+    esac
+}
+
 cmd_prune() {
-    if [[ $# -gt 0 ]]; then
-        if [[ "$1" == -* ]]; then
-            print_argument_error prune "Unknown option: $1"
-        else
-            print_argument_error prune "Unexpected argument: $1"
-        fi
-        return 1
-    fi
+    local mode='' arg
+    for arg in "$@"; do
+        case "$arg" in
+            --verbose|--json)
+                if [[ -n $mode ]]; then
+                    print_argument_error prune 'Use either --verbose or --json, not both or repeated flags'
+                    return 1
+                fi
+                mode=$arg ;;
+            -*) print_argument_error prune "Unknown option: $arg"; return 1 ;;
+            *)  print_argument_error prune "Unexpected argument: $arg"; return 1 ;;
+        esac
+    done
 
     acquire_store_lock || return 1
     validate_store strict || return 1
     local -A reachable=() children=() in_tree=()
     local -a closed_ids=() queue=() remove=()
     local id current ref_id parent
-    local head=0 count=0 retained=0
+    local head=0 count
 
     for id in ${STORE_IDS[@]+"${STORE_IDS[@]}"}; do
         parent=${STORE_PARENT[$id]}
@@ -1689,10 +1731,10 @@ cmd_prune() {
         fi
     done
 
-    [[ ${#closed_ids[@]} -eq 0 ]] && {
-        echo "No closed tickets to prune"
-        return 0
-    }
+    if (( ! ${#closed_ids[@]} )); then
+        print_prune_summary "$mode" 0 0
+        return
+    fi
 
     # Descend only from active tasks, not from a closed dependency or ancestor
     # that the reference walk happens to retain.
@@ -1729,25 +1771,23 @@ cmd_prune() {
         ) || return 1
     fi
 
-    for id in "${closed_ids[@]}"; do
-        if [[ -n "${reachable[$id]:-}" ]]; then
-            echo "Retained $id (still reachable from non-closed tickets)"
-            ((retained += 1))
-            continue
-        fi
-
-        echo "Pruned $id"
-        ((count += 1))
-    done
-
-    [[ $count -gt 0 ]] && echo "Pruned $count ticket(s)"
-    [[ $retained -gt 0 ]] && echo "Retained $retained closed ticket(s) still reachable from non-closed tickets"
-    return 0
+    # Report only after every removal batch succeeded. Both counts exclude active work.
+    if [[ $mode == --verbose ]]; then
+        for id in "${closed_ids[@]}"; do
+            if [[ -n ${reachable[$id]:-} ]]; then
+                echo "Retained $id (still reachable from non-closed tickets)"
+            else
+                echo "Pruned $id"
+            fi
+        done
+    fi
+    count=${#remove[@]}
+    print_prune_summary "$mode" "$count" "$(( ${#closed_ids[@]} - count ))"
 }
 
 cmd_delete() {
     if [[ $# -ne 1 ]]; then
-        print_usage delete >&2
+        print_argument_error delete
         return 1
     fi
     if [[ "$1" == -* ]]; then
@@ -1764,7 +1804,8 @@ cmd_delete() {
     refs=$(ticket_references "$id") || return 1
 
     if [[ -n "$refs" ]]; then
-        echo "Error: cannot delete $id ($(format_references "$refs"))" >&2
+        echo "[E_REFERENCED] Error: cannot delete $id ($(format_references "$refs"))." >&2
+        echo "Review references first: see 'tk help undep' for dependencies and 'tk help update' for parent links." >&2
         return 1
     fi
 
@@ -1861,7 +1902,7 @@ cmd_blocked() {
 
 cmd_undep() {
     if [[ $# -ne 2 ]]; then
-        print_usage undep >&2
+        print_argument_error undep
         return 1
     fi
     if [[ "$1" == -* || "$2" == -* ]]; then
@@ -1884,30 +1925,31 @@ cmd_undep() {
     validate_id_fragment "$dep_id" || return 1
 
     # Match the stored edges, including any whose target has disappeared.
-    local candidate matched_id="" remaining=""
+    local candidate remaining=""
+    local -a matches=()
     for candidate in ${STORE_DEPS[$id]}; do
         if [[ $candidate == *"$dep_id"* ]]; then
-            if [[ -n $matched_id ]]; then
-                printf "Error: ambiguous ID '%s' matches multiple stored dependencies\n" "$dep_id" >&2
-                return 1
-            fi
-            matched_id=$candidate
+            matches+=("$candidate")
+            (( ${#matches[@]} > ID_SAMPLE_LIMIT )) && break
         else
             remaining+="${remaining:+, }$candidate"
         fi
     done
-    if [[ -z $matched_id ]]; then
+    if (( ${#matches[@]} > 1 )); then
+        print_ambiguous_id "$dep_id" 'stored dependencies' "${matches[@]}"
+        return 1
+    elif (( ! ${#matches[@]} )); then
         echo "Dependency not found"
         return 0
     fi
 
     update_yaml_field "$file" deps "[$remaining]"
-    echo "Removed dependency: $id -/-> $matched_id"
+    echo "Removed dependency: $id -/-> ${matches[0]}"
 }
 
 cmd_show() {
     if [[ $# -ne 1 ]]; then
-        print_usage show >&2
+        print_argument_error show
         return 1
     fi
     if [[ "$1" == -* ]]; then
@@ -2056,7 +2098,7 @@ cmd_show() {
 
 cmd_add_note() {
     if [[ $# -lt 1 ]]; then
-        print_usage add-note >&2
+        print_argument_error add-note
         return 1
     fi
     if [[ "$1" == -* ]]; then
@@ -2079,18 +2121,15 @@ cmd_add_note() {
         done
     fi
 
-    local note
+    local note=''
     if [[ $# -gt 0 ]]; then
         note="$*"
     elif [[ ! -t 0 ]]; then
         note=$(cat)
-    else
-        echo "Error: no note provided" >&2
-        return 1
     fi
 
     if [[ -z "$note" ]]; then
-        echo "Error: no note provided" >&2
+        print_argument_error add-note 'Error: no note provided. Pass text or pipe it on stdin.'
         return 1
     fi
 
@@ -2113,8 +2152,7 @@ cmd_help() {
     subtopic="${2:-}"
 
     if [[ -z "$subtopic" && "$topic" == "dep-tree" ]]; then
-        echo "Unknown help topic: $topic" >&2
-        print_usage help >&2
+        print_argument_error help "Unknown help topic: $topic"
         return 1
     fi
 
@@ -2127,8 +2165,7 @@ cmd_help() {
         if [[ "$topic" == "dep" && "$subtopic" == "tree" ]]; then
             topic="dep-tree"
         else
-            echo "Unknown help topic: $topic $subtopic" >&2
-            print_usage help >&2
+            print_argument_error help "Unknown help topic: $topic $subtopic"
             return 1
         fi
     fi
@@ -2138,63 +2175,27 @@ cmd_help() {
     case "$topic" in
         "")
             cat << EOF
-$cmd - minimal ticket system with dependency tracking
+Usage: $cmd <command> [args]    Details: $cmd help <command> or $cmd <command> --help
 
-Usage: $cmd <command> [args]
+Find work (unique partial IDs accepted)
+  ready [--parent ID]       Unblocked open or in-progress tickets
+  blocked                   Tickets waiting on dependencies
+  ls|list [--status X]...   All tickets or selected statuses
+  tree [ID]                 Parent/child hierarchy
+  show ID                   Full ticket, notes and relationships
 
-Commands:
-  init [--tracked]         Initialize .tickets/ and ignore it by default
-  create [title] [options] Create ticket, prints ID
-    -d, --description      Description text, or '-' to read from stdin
-    -p, --priority         Priority 0-4, 0=highest [default: 2]
-    --draft                Create a draft instead of an open ticket
-    --start                Create in progress (incompatible with --draft)
-    --parent               Parent ticket ID
-  update <id> [options]    Replace title, description, priority, or parent; keep status and notes
-  start <id>               Set status to in_progress
-  close <id> [--note text] Close and optionally append a note atomically
-  reopen <id>              Set status to open
-  status <id> <status>     Update status (${VALID_STATUSES// /|})
-  dep <id> <dep-id>        Add dependency (id depends on dep-id)
-  dep tree [--full] [id]   Show dependency tree, optionally for one ticket
-  undep <id> <dep-id>      Remove dependency
-  ls|list [--status X]... [--parent ID]  List tickets, optionally just descendants of ID
-  tree [id] [--status X]...              Show matching tickets and their ancestors
-  ready [--parent ID]      List open/in-progress tickets with deps resolved
-  blocked                  List open/in-progress tickets with unresolved deps
-  done                     Exit 0 when all tickets are closed, 1 otherwise
-  closed [--limit N]       List recently closed tickets (default 20, by mtime)
-  prune                    Remove unreachable closed tickets across the entire store
-  delete <id>              Delete one unreferenced ticket
-  show <id>                Display ticket
-  add-note <id> [text]     Append timestamped note (or pipe via stdin)
+Work
+  create "Title" [--start] [--parent ID]   Print ID only; --start begins work
+  start ID                  Mark in progress
+  add-note ID [text]        Append progress (or pipe stdin)
+  close ID [--note text]    Close and optionally record a note atomically
+  dep A B                   A depends on B; finish B first
+  dep tree [ID]             Inspect blockers; undep A B removes the link
+  Also: update, status, reopen, closed, done, delete
 
-Create work with '$cmd create "Title"' and optionally group it under a larger task with '--parent <id>' to model a subtask. Use '$cmd dep <id> <dep-id>' when one ticket is blocked by another ticket and cannot be completed first. In other words, A -> B means ticket A depends on B. Use parent/child links to describe breakdown of work, and dependency links to describe execution order or blocking relationships.
-
-Examples:
-  $cmd create "Ship release notes"
-  $cmd create "Draft changelog" --parent abc123
-  $cmd create "Publish GitHub release" --parent abc123
-  $cmd dep publish-id changelog-id   # publish is blocked by changelog
-
-Writes require filesystem hard links in the ticket store. Stop all older
-writers before upgrading, even in the same timezone. An empty legacy .lock
-is never removed automatically. Stop all writers and verify the lock is
-still empty before removing it manually.
-
-For a single atomic change:
-  $cmd create "Write tests" --start
-  $cmd close abc123 --note "Tests passed"
-
-Chain with && to stop on failure. Each command locks separately; there is no rollback.
-  id=\$($cmd create "Write tests") && $cmd start "\$id"
-  $cmd add-note abc123 "Tests passed" && $cmd close abc123
-
-Before changing projects, pin the absolute store path from the project root:
-  ( export TICKETS_DIR="\$PWD/.tickets" && cd /path/to/other-project && $cmd close abc123 )
-
-Use '$cmd close abc123 && $cmd prune' only for global cleanup: prune covers the
-entire selected store, not just the last ticket or its tree.
+Store: .tickets in this directory or above; override with TICKETS_DIR.
+  init [--tracked]          Set up a store; see '$cmd help init' for lock safety
+  prune [--verbose | --json]  Deletes unreachable closed tickets STORE-WIDE
 EOF
             ;;
         init)
@@ -2202,6 +2203,14 @@ EOF
             cat << EOF
 
 Initialize the ticket store. By default, add .tickets/ to .gitignore.
+Check the working directory first: init and create can make a new store.
+Before changing projects, pin the absolute store path from the project root:
+  ( export TICKETS_DIR="\$PWD/.tickets" && cd /path/to/other-project && $cmd ready )
+
+Writes require filesystem hard links in the ticket store. Stop all older
+writers before upgrading, even in the same timezone. An empty legacy .lock
+is never removed automatically. Stop all writers and verify the lock is
+still empty before removing it manually.
 
 Options:
   --tracked  Leave .tickets/ trackable by git
@@ -2215,6 +2224,8 @@ EOF
             cat << EOF
 
 Create a ticket (open by default) and print only its ID. The title defaults to "Untitled".
+If no store exists, create one here or at TICKETS_DIR. See '$cmd help init'.
+Use --parent to group subtasks; use '$cmd dep A B' when A must wait for B.
 
 Options:
   -d, --description <text>  Description text, or '-' to read from stdin
@@ -2264,6 +2275,9 @@ one atomic change. Use --note - for LF text on stdin (no NUL bytes) or
 If already closed, --note fails without adding anything. Check '$cmd show <id>'
 before retrying, or use '$cmd add-note <id>' to append to a closed ticket.
 
+Chain with && to stop on failure. Each command locks separately; there is no rollback.
+  $cmd add-note abc123 "Tests passed" && $cmd close abc123
+
 Examples:
   $cmd close abc123
   $cmd close abc123 --note "Validated the fix"
@@ -2302,12 +2316,13 @@ EOF
             print_usage dep
             cat << EOF
 
-Add a blocking dependency: <id> depends on <dependency-id>.
+Add a blocking dependency: <id> depends on <dependency-id> (finish the second first).
+For work breakdown without blocking, use create --parent instead.
 Direct and transitive dependency cycles are rejected.
 Use '$cmd dep tree --help' for dependency-tree options.
 
 Example:
-  $cmd dep task-id blocker-id
+  $cmd dep abc123 def456   # abc123 waits for def456
 EOF
             ;;
         dep-tree)
@@ -2417,8 +2432,10 @@ Prune the entire selected store, not just the last ticket or its tree.
 Keep non-closed tickets and all their descendants, then follow parent and
 dependency links transitively from that set. Delete all other closed tickets.
 
-Example:
-  $cmd prune
+Output (choose before cleanup; all modes delete tickets):
+  default    One line counting closed tickets pruned and retained, including zeros
+  --verbose  Previous per-ticket details and totals for this operation
+  --json     One object with integer counts, e.g. {"pruned":2,"retained":0}
 EOF
             ;;
         delete)
@@ -2426,6 +2443,8 @@ EOF
             cat << EOF
 
 Delete one ticket. Referenced tickets cannot be deleted.
+Review each reference before removing a dependency with '$cmd undep' or
+reparenting a child with '$cmd update' (--parent or --clear-parent).
 Partial IDs are accepted when unambiguous.
 
 Example:
@@ -2469,8 +2488,7 @@ Examples:
 EOF
             ;;
         *)
-            echo "Unknown help topic: $topic" >&2
-            print_usage help >&2
+            print_argument_error help "Unknown help topic: $topic"
             return 1
             ;;
     esac
@@ -2486,7 +2504,7 @@ if [[ "${1:-}" == "help" ]]; then
         [[ "$arg" == "--help" || "$arg" == "-h" ]] && continue
         help_args+=("$arg")
     done
-    cmd_help "${help_args[@]}"
+    cmd_help ${help_args[@]+"${help_args[@]}"}
     exit $?
 fi
 
@@ -2501,10 +2519,10 @@ fi
 
 # Reject unknown commands before help dispatch or ticket-store discovery.
 case "${1:-}" in
-    ""|init|create|update|start|close|reopen|status|dep|undep|ls|list|tree|ready|blocked|done|closed|prune|delete|show|add-note) ;;
+    "") print_argument_error help 'Missing command.'; exit 1 ;;
+    init|create|update|start|close|reopen|status|dep|undep|ls|list|tree|ready|blocked|done|closed|prune|delete|show|add-note) ;;
     *)
-        printf 'Unknown command: %s\n' "$1" >&2
-        cmd_help >&2
+        printf "[E_COMMAND] Unknown command: %.80s. See 'tk help' for commands.\n" "${1//[[:cntrl:]]/?}" >&2
         exit 1
         ;;
 esac
@@ -2528,14 +2546,10 @@ if [[ $help_requested -eq 1 ]]; then
     exit $?
 fi
 
-# Initialize tickets dir for built-in commands (skip for help)
-case "${1:-help}" in
-    help|--help|-h) ;;
-    *) init_tickets_dir "$@" || exit 1 ;;
-esac
+init_tickets_dir "$@" || exit 1
 
 # Built-in commands
-case "${1:-help}" in
+case "$1" in
     init)   shift; cmd_init "$@" ;;
     create) shift; cmd_create "$@" ;;
     update) shift; cmd_update "$@" ;;
@@ -2554,11 +2568,4 @@ case "${1:-help}" in
     delete) shift; cmd_delete "$@" ;;
     show)   shift; cmd_show "$@" ;;
     add-note) shift; cmd_add_note "$@" ;;
-    help) shift; cmd_help "$@" ;;
-    --help|-h) cmd_help ;;
-    *)
-        printf 'Unknown command: %s\n' "$1" >&2
-        cmd_help >&2
-        exit 1
-        ;;
 esac
