@@ -129,6 +129,8 @@ Run the regression suite from the repository root:
 
 The tests use temporary workspaces and exercise the CLI end-to-end, including ticket creation, status updates, dependencies, pruning, partial ID resolution, and the known regression cases.
 
+For a longer concurrency check, run `./test/stress.sh`. It uses a disposable store seeded with 112 tickets. Six agents in two timezones create, annotate and close tickets, then the test checks their results against the files on disk.
+
 ## Notes
 
 - Tickets are stored as LF-terminated Markdown files in `.tickets/`
